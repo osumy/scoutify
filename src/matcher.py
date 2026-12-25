@@ -15,7 +15,7 @@ from typing import List, Optional, Tuple
 
 from rapidfuzz import fuzz
 
-from src.normalizer import normalize_text, to_phonetic
+from src.normalizer import normalize_text, to_consonant_skeleton, to_phonetic
 
 
 @dataclass
@@ -29,12 +29,13 @@ class SeedVenue:
     is_active: int
     norm_name: str = ""
     phonetic_name: str = ""
+    skeleton_name: str = ""
 
 
 @dataclass
 class MatchOutcome:
     matched_venue_id: Optional[str]
-    status: str           # matched_approved | matched_rejected | review_needed | new_candidate
+    status: str           # matched_approved | matched_pending | matched_rejected | review_needed | new_candidate
     match_tier: str       # strict | loose | none
     name_score: float
     dist_m: Optional[float]
@@ -60,7 +61,8 @@ def haversine_m(lat1: Optional[float], lng1: Optional[float], lat2: Optional[flo
 
 
 def compute_name_similarity(name_a: str, name_b: str, norm_a: Optional[str] = None, norm_b: Optional[str] = None,
-                            phon_a: Optional[str] = None, phon_b: Optional[str] = None) -> float:
+                            phon_a: Optional[str] = None, phon_b: Optional[str] = None,
+                            skel_a: Optional[str] = None, skel_b: Optional[str] = None) -> float:
     na = norm_a if norm_a is not None else normalize_text(name_a)
     nb = norm_b if norm_b is not None else normalize_text(name_b)
     if not na or not nb:
@@ -73,13 +75,29 @@ def compute_name_similarity(name_a: str, name_b: str, norm_a: Optional[str] = No
     pb = phon_b if phon_b is not None else to_phonetic(name_b)
     phon = (fuzz.ratio(pa.replace(" ", ""), pb.replace(" ", "")) / 100.0) if (pa and pb) else 0.0
 
+    # Guarded consonant-skeleton similarity for Persian↔English transliteration
+    # (short vowels are omitted in Persian). Requires >=3 consonants and caps
+    # score so unrelated short names don't hit the 0.95 long-distance strict tier.
+    skel_score = 0.0
+    sa = skel_a if skel_a is not None else to_consonant_skeleton(pa, is_phonetic=True)
+    sb = skel_b if skel_b is not None else to_consonant_skeleton(pb, is_phonetic=True)
+    if min(len(sa), len(sb)) >= 3:
+        raw_skel = fuzz.ratio(sa, sb) / 100.0
+        # Handle Persian trailing و (v) acting as vowel u/oo (e.g. گردو grdv vs Gerdoo grd)
+        sa2 = sa[:-1] if sa.endswith("v") and len(sa) > 3 else sa
+        sb2 = sb[:-1] if sb.endswith("v") and len(sb) > 3 else sb
+        if sa2 != sa or sb2 != sb:
+            raw_skel = max(raw_skel, fuzz.ratio(sa2, sb2) / 100.0)
+        cap = 0.92 if min(len(sa), len(sb)) >= 4 else 0.88
+        skel_score = raw_skel * cap
+
     # Guarded token containment: cap below strict 0.85 so single shared neighborhood tokens go to review_needed
     token_score = 0.0
     shorter = na if len(na) <= len(nb) else nb
     if len(shorter.replace(" ", "")) >= 3:
         token_score = fuzz.token_set_ratio(na, nb) / 100.0 * 0.83
 
-    return max(direct, joined, phon, token_score)
+    return max(direct, joined, phon, skel_score, token_score)
 
 
 def check_phone_match(phone_a: Optional[str], phone_b: Optional[str]) -> bool:
@@ -98,12 +116,22 @@ def evaluate_pair(
     seed: SeedVenue,
     norm_title: str,
     phon_title: str,
+    skel_title: Optional[str] = None,
 ) -> Optional[Tuple[str, float, Optional[float], bool, float]]:
     dist = haversine_m(lat, lng, seed.lat, seed.lng)
     if dist is not None and dist > 2500.0:
         return None
 
-    name_score = compute_name_similarity(title, seed.name, norm_title, seed.norm_name, phon_title, seed.phonetic_name)
+    name_score = compute_name_similarity(
+        title,
+        seed.name,
+        norm_title,
+        seed.norm_name,
+        phon_title,
+        seed.phonetic_name,
+        skel_title,
+        seed.skeleton_name or None,
+    )
     phone_hit = check_phone_match(phone_norm, seed.phone_norm)
 
     if dist is None:
@@ -159,6 +187,7 @@ def match_place_against_seeds(
     """Finds the best matching SeedVenue for a discovered Google Maps place."""
     norm_title = normalize_text(title)
     phon_title = to_phonetic(title)
+    skel_title = to_consonant_skeleton(phon_title, is_phonetic=True)
 
     best_tuple = None
     best_seed: Optional[SeedVenue] = None
@@ -178,7 +207,7 @@ def match_place_against_seeds(
         if has_coords and s.lat is not None and s.lng is not None:
             if abs(s.lat - lat) > 0.024 or abs(s.lng - lng) > 0.030:
                 continue
-        res = evaluate_pair(title, lat, lng, phone_norm, s, norm_title, phon_title)
+        res = evaluate_pair(title, lat, lng, phone_norm, s, norm_title, phon_title, skel_title)
         if not res:
             continue
         tier, nscore, dist, phit, comp = res

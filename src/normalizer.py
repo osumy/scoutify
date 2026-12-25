@@ -34,12 +34,35 @@ STOP_WORDS = {
     "cream", "juice", "bar", "house", "branch", "tehran", "the", "and",
 }
 
+DUP_CHARS_RE = re.compile(r"(.)\1+")
+VOWELS_SPACE_RE = re.compile(r"[aeiou ]+")
+
+# Order matters: match multi-character English digraphs before single letters.
+# Maps both Persian and English onto a shared single-character phonetic alphabet
+# so Levenshtein distance treats e.g. ش/sh, خ/kh, چ/ch, ژ/zh/j as 1 unit.
+EN_DIGRAPH_SUBS = (
+    (re.compile(r"tch"), "C"),
+    (re.compile(r"ph"), "f"),
+    (re.compile(r"kh"), "X"),
+    (re.compile(r"sh"), "S"),
+    (re.compile(r"ch"), "C"),
+    (re.compile(r"zh"), "j"),
+    (re.compile(r"gh"), "q"),
+    (re.compile(r"qu"), "k"),
+    (re.compile(r"oo|ou|uu"), "u"),
+    (re.compile(r"ee|ea|ei|ey|ai"), "i"),
+    (re.compile(r"c(?=[eiy])"), "s"),
+    (re.compile(r"c"), "k"),
+    (re.compile(r"x"), "ks"),
+)
+
 PHONETIC_MAP: Dict[str, str] = {
-    "ا": "a", "ب": "b", "پ": "p", "ت": "t", "ث": "s", "ج": "j", "چ": "ch",
-    "ح": "h", "خ": "kh", "د": "d", "ذ": "z", "ر": "r", "ز": "z", "ژ": "zh",
-    "س": "s", "ش": "sh", "ص": "s", "ض": "z", "ط": "t", "ظ": "z", "ع": "a",
-    "غ": "gh", "ف": "f", "ق": "gh", "ک": "k", "گ": "g", "ل": "l", "م": "m",
-    "ن": "n", "و": "o", "ه": "h", "ی": "i",
+    "ا": "a", "ب": "b", "پ": "p", "ت": "t", "ث": "s", "ج": "j", "چ": "C",
+    "ح": "h", "خ": "X", "د": "d", "ذ": "z", "ر": "r", "ز": "z", "ژ": "j",
+    "س": "s", "ش": "S", "ص": "s", "ض": "z", "ط": "t", "ظ": "z", "ع": "a",
+    "غ": "q", "ف": "f", "ق": "q", "ک": "k", "گ": "g", "ل": "l", "م": "m",
+    "ن": "n", "و": "v", "ه": "h", "ی": "i",
+    "w": "v", "y": "i",
 }
 
 
@@ -58,13 +81,29 @@ def normalize_text(text: Optional[str], remove_stop_words: bool = True) -> str:
 
 def to_phonetic(text: Optional[str]) -> str:
     norm = normalize_text(text, remove_stop_words=True)
+    if not norm:
+        return ""
+    s = norm
+    for pat, repl in EN_DIGRAPH_SUBS:
+        s = pat.sub(repl, s)
     out: List[str] = []
-    for ch in norm:
+    for ch in s:
         if ch in PHONETIC_MAP:
             out.append(PHONETIC_MAP[ch])
         elif ch.isalnum() or ch == " ":
             out.append(ch)
-    return MULTISPACE_RE.sub(" ", "".join(out)).strip()
+    res = MULTISPACE_RE.sub(" ", "".join(out)).strip()
+    return DUP_CHARS_RE.sub(r"\1", res)
+
+
+def to_consonant_skeleton(text_or_phon: Optional[str], *, is_phonetic: bool = False) -> str:
+    """Strips vowels and spaces from a canonical phonetic string for Persian↔English matching."""
+    if not text_or_phon:
+        return ""
+    phon = text_or_phon if is_phonetic else to_phonetic(text_or_phon)
+    if not phon:
+        return ""
+    return DUP_CHARS_RE.sub(r"\1", VOWELS_SPACE_RE.sub("", phon))
 
 
 def normalize_phone(raw: Optional[str]) -> Optional[str]:

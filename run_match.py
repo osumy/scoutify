@@ -12,7 +12,7 @@ from typing import List
 from config import DATA_DIR, SCOUTIFY_DB_PATH, SEED_DB_PATH
 from src.db import ScoutifyDB, utc_now_iso
 from src.matcher import SeedVenue, build_seed_spatial_index, match_place_against_seeds
-from src.normalizer import normalize_text, to_phonetic
+from src.normalizer import normalize_text, to_consonant_skeleton, to_phonetic
 
 
 def load_seeds(seed_db_path: Path) -> List[SeedVenue]:
@@ -28,6 +28,7 @@ def load_seeds(seed_db_path: Path) -> List[SeedVenue]:
     seeds: List[SeedVenue] = []
     for r in rows:
         name = r["name"] or ""
+        phon = to_phonetic(name)
         seeds.append(
             SeedVenue(
                 venue_id=r["venue_id"],
@@ -38,7 +39,8 @@ def load_seeds(seed_db_path: Path) -> List[SeedVenue]:
                 moderation_status=r["moderation_status"] or "unknown",
                 is_active=int(r["is_active"] or 0),
                 norm_name=normalize_text(name),
-                phonetic_name=to_phonetic(name),
+                phonetic_name=phon,
+                skeleton_name=to_consonant_skeleton(phon, is_phonetic=True),
             )
         )
     return seeds
