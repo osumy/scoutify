@@ -1,0 +1,3 @@
+{
+  "install": "if [ ! -x .venv/bin/python ]; then python3 -m venv .venv; fi && .venv/bin/pip install --no-input -q -r requirements.txt && .venv/bin/patchright install chromium"
+}
