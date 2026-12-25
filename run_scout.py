@@ -21,7 +21,6 @@ from config import (
     PacingConfig,
     SCOUTIFY_DB_PATH,
     SPLIT_IN_BOUNDS_CAP,
-    SPLIT_RAW_CAP,
     START_ZOOM,
     TEHRAN_BBOX,
 )
@@ -100,8 +99,13 @@ async def run_scout(args: argparse.Namespace) -> None:
 
             if res.status == "blocked":
                 logger.error(f"CIRCUIT BREAKER TRIPPED on {cid}: {res.error} — stopping cleanly.")
-                new_status = "failed" if (int(cell["attempts"]) + 1) >= MAX_CELL_ATTEMPTS else "retry_later"
-                db.update_cell_status(cid, new_status, error=res.error, limited_view=res.limited_view)
+                db.update_cell_status(
+                    cid,
+                    "retry_later",
+                    error=res.error,
+                    limited_view=res.limited_view,
+                    increment_attempts=False,
+                )
                 break
 
             if res.status == "error":

@@ -270,22 +270,27 @@ class ScoutBrowser:
                 block_reason = f"http_{resp.status}"
                 return
             if ("tbm=map" in url or "/maps/rpc/" in url) and resp.status == 200:
+                is_feed_rpc = "tbm=map" in url
                 rpc_responses += 1
                 try:
                     cl_header = resp.headers.get("content-length")
                     if cl_header and cl_header.isdigit() and int(cl_header) > self.pacing.max_rpc_payload_bytes:
                         return
                     body = await resp.text()
+                    if not body or not body.strip():
+                        return
                     data = safe_load_gmaps_json(body, self.pacing.max_rpc_payload_bytes)
                     if data is None:
-                        parse_errors += 1
+                        if is_feed_rpc:
+                            parse_errors += 1
                     else:
                         extracted = extract_rpc_stats_and_places(data)
                         if extracted:
                             pagination_rpc_count += 1
                             rpc_places.extend(extracted)
                 except Exception:
-                    parse_errors += 1
+                    if is_feed_rpc:
+                        parse_errors += 1
 
         def on_response(resp: Any) -> None:
             t = asyncio.create_task(handle_response(resp))

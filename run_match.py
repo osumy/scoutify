@@ -69,6 +69,7 @@ def run_match(args: argparse.Namespace) -> None:
     now = utc_now_iso()
     counts = {
         "matched_approved": 0,
+        "matched_pending": 0,
         "matched_rejected": 0,
         "review_needed": 0,
         "new_candidate": 0,

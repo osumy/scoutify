@@ -193,6 +193,7 @@ class ScoutifyDB:
         limited_view: bool = False,
         reached_end: bool = False,
         error: Optional[str] = None,
+        increment_attempts: bool = True,
     ) -> None:
         self.con.execute(
             """
@@ -205,7 +206,7 @@ class ScoutifyDB:
                 hit_cap = ?,
                 limited_view = ?,
                 reached_end = ?,
-                attempts = attempts + 1,
+                attempts = attempts + ?,
                 last_error = ?,
                 updated_at = ?
             WHERE cell_id = ?
@@ -219,6 +220,7 @@ class ScoutifyDB:
                 1 if hit_cap else 0,
                 1 if limited_view else 0,
                 1 if reached_end else 0,
+                1 if increment_attempts else 0,
                 error,
                 utc_now_iso(),
                 cell_id,
@@ -323,7 +325,7 @@ class ScoutifyDB:
                         reviews_count = COALESCE(?, raw_places.reviews_count),
                         address_snippet = COALESCE(raw_places.address_snippet, ?),
                         is_perm_closed = MAX(raw_places.is_perm_closed, ?),
-                        is_temp_closed = ?,
+                        is_temp_closed = MAX(raw_places.is_temp_closed, ?),
                         seen_organic = ?,
                         is_sponsored_only = ?,
                         source_cell_id = CASE WHEN ? THEN ? ELSE raw_places.source_cell_id END,

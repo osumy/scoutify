@@ -202,7 +202,12 @@ def match_place_against_seeds(
 
     _, tier, nscore, dist, phit, comp = best_tuple
     if tier == "strict":
-        status = "matched_rejected" if best_seed.moderation_status == "rejected" else "matched_approved"
+        if best_seed.moderation_status == "rejected":
+            status = "matched_rejected"
+        elif best_seed.moderation_status == "pending":
+            status = "matched_pending"
+        else:
+            status = "matched_approved"
     else:
         status = "review_needed"
 

@@ -91,15 +91,57 @@ def extract_rpc_stats_and_places(payload: Any) -> List[Dict[str, Any]]:
                             rating = float(r_val)
                         if isinstance(c_val, int) and not isinstance(c_val, bool) and c_val >= 0:
                             reviews_count = int(c_val)
-                    # Place ID / KGMID anywhere in shallow strings
+                    # Address snippet from classic Google Maps RPC slots (18 full / 39 short)
+                    address_snippet = None
+                    for idx in (18, 39):
+                        if len(node) > idx and isinstance(node[idx], str):
+                            cand = node[idx].strip()
+                            if (
+                                cand
+                                and cand != title
+                                and not cand.startswith(("0x", "/", "http://", "https://"))
+                            ):
+                                address_snippet = cand
+                                break
+                    # Place ID / KGMID and closure markers in shallow elements
                     place_id = None
                     kgmid = None
+                    is_perm_closed = 0
+                    is_temp_closed = 0
+
+                    def _scan_flags(val: Any, d: int = 0) -> None:
+                        nonlocal is_perm_closed, is_temp_closed
+                        if d > 2:
+                            return
+                        if isinstance(val, str):
+                            low = val.lower()
+                            if (
+                                "permanently closed" in low
+                                or "بسته شده به صورت دائمی" in val
+                                or "دائماً بسته" in val
+                            ):
+                                is_perm_closed = 1
+                            if (
+                                "temporarily closed" in low
+                                or "بسته شده موقتاً" in val
+                                or "موقتاً بسته" in val
+                            ):
+                                is_temp_closed = 1
+                        elif isinstance(val, list):
+                            for item in val[:40]:
+                                _scan_flags(item, d + 1)
+
                     for elem in node:
                         if isinstance(elem, str):
                             if not place_id and PLACE_ID_STRICT_RE.match(elem):
                                 place_id = elem
                             elif not kgmid and KGMID_STRICT_RE.match(elem):
                                 kgmid = elem
+                            else:
+                                _scan_flags(elem, 0)
+                        elif isinstance(elem, list):
+                            _scan_flags(elem, 1)
+
                     if title:
                         entry = found.setdefault(
                             fid,
@@ -109,10 +151,13 @@ def extract_rpc_stats_and_places(payload: Any) -> List[Dict[str, Any]]:
                                 "kgmid": kgmid,
                                 "title": title,
                                 "category": categories,
+                                "address_snippet": address_snippet,
                                 "lat": lat,
                                 "lng": lng,
                                 "rating": rating,
                                 "reviews_count": reviews_count,
+                                "is_perm_closed": is_perm_closed,
+                                "is_temp_closed": is_temp_closed,
                                 "source": "rpc",
                             },
                         )
@@ -120,8 +165,14 @@ def extract_rpc_stats_and_places(payload: Any) -> List[Dict[str, Any]]:
                             entry["place_id"] = place_id
                         if not entry.get("kgmid") and kgmid:
                             entry["kgmid"] = kgmid
+                        if not entry.get("address_snippet") and address_snippet:
+                            entry["address_snippet"] = address_snippet
                         if entry.get("lat") is None and lat is not None:
                             entry["lat"], entry["lng"] = lat, lng
+                        if is_perm_closed:
+                            entry["is_perm_closed"] = 1
+                        if is_temp_closed:
+                            entry["is_temp_closed"] = 1
                     return  # Don't recurse deep inside an already-matched place record
 
             for child in node:
