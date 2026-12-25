@@ -1,0 +1,6 @@
+loguru>=0.7.2
+pydantic>=2.7.0
+rapidfuzz>=3.9.0
+patchright>=1.50.0
+# Optional comparison engine:
+# camoufox[geoip]>=0.4.0

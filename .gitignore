@@ -1,0 +1,43 @@
+# Data & Databases (never commit dumps or scraped outputs)
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sql
+*.dump
+*.rar
+*.zip
+
+# Secrets & Credentials
+.env
+.env.*
+kaggle.json
+.kaggle/
+access_token
+*.pem
+*.key
+
+# Logs & Artifacts
+logs/
+*.log
+*.json.bak
+pilot_results/
+kaggle_staging/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
