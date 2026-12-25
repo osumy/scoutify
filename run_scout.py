@@ -74,14 +74,16 @@ def decide_cell(cell: dict, res: CellScanResult, known: int) -> tuple[str, str |
     retry = "failed" if cell.get("attempts", 0) + 1 >= MAX_CELL_ATTEMPTS else "retry_later"
     if res.status in ("blocked", "error"):
         return retry, res.error or res.status
-    if res.limited_view or res.error:
-        return retry, "limited_view" if res.limited_view else res.error
+    if res.error:
+        return retry, res.error
     if res.parse_errors:
         return retry, "parse_errors"
-    if res.status == "no_results" and not known:
+    if res.status == "no_results" and not known and not res.limited_view:
         return "done", None
     if not res.organic_count:
         return retry, "empty_feed"
+    if not res.usable_count:
+        return retry, "missing_discovery_fields"
     dense = (
         res.in_bounds_count >= SPLIT_IN_BOUNDS_CAP
         or known >= SPLIT_IN_BOUNDS_CAP
@@ -117,7 +119,8 @@ def save_scan(db: ScoutifyDB, cell: dict, res: CellScanResult, known: int) -> st
             reached_end=res.reached_end, error=reason, commit=False,
         )
     logger.info(f"{cid}: {status} local={res.in_bounds_count} organic={res.organic_count} "
-                f"known={known} new={new_count} end={res.reached_end} reason={reason}")
+                f"usable={res.usable_count} limited={res.limited_view} known={known} "
+                f"new={new_count} end={res.reached_end} reason={reason}")
     return status
 
 
@@ -164,7 +167,6 @@ async def process_queue(args: argparse.Namespace, db: ScoutifyDB) -> None:
     processed = 0
     consecutive_empty = 0
     consecutive_parse_errors = 0
-    consecutive_limited_view = 0
 
     try:
         await browser.start()
@@ -184,15 +186,15 @@ async def process_queue(args: argparse.Namespace, db: ScoutifyDB) -> None:
             res = await browser.scan_cell(cell, max_scrolls=pacing.max_scrolls_per_cell)
 
             save_scan(db, cell, res, count_in_cell(points, cell))
-            consecutive_limited_view = consecutive_limited_view + 1 if res.limited_view else 0
-            consecutive_empty = consecutive_empty + 1 if res.status == "ok" and not res.organic_count else 0
+            no_leads = not res.usable_count and (res.status in ("ok", "single_place") or res.limited_view)
+            consecutive_empty = consecutive_empty + 1 if no_leads else 0
             consecutive_parse_errors = consecutive_parse_errors + res.parse_errors if res.parse_errors else 0
-            if (res.status == "blocked" or consecutive_limited_view >= pacing.limited_view_trip_limit
+            if (res.status == "blocked"
                     or consecutive_empty >= pacing.empty_feeds_trip_limit
                     or consecutive_parse_errors >= pacing.parse_errors_trip_limit):
-                reason = "limited_view" if res.limited_view and res.status == "ok" else res.error or res.status
+                reason = res.error or ("missing_discovery_fields" if no_leads else res.status)
                 logger.warning(f"Scan paused at {cid}: {reason}, "
-                               f"limited={consecutive_limited_view}, empty={consecutive_empty}, "
+                               f"no usable leads={consecutive_empty}, "
                                f"parse errors={consecutive_parse_errors}")
                 break
 
@@ -219,7 +221,7 @@ def main() -> None:
     parser.add_argument("--no-polygon", action="store_true", help="Use full rectangle instead of Tehran polygon mask")
     parser.add_argument("--retry-failed", action="store_true", help="Reset failed cells back to pending before scanning")
     parser.add_argument("--retry-incomplete", action="store_true", help="Reset done/capped cells with reached_end=0 back to pending")
-    parser.add_argument("--retry-limited", action="store_true", help="Reset limited_view cells back to pending")
+    parser.add_argument("--retry-limited", action="store_true", help="Reset failed or retryable limited-view cells")
     parser.add_argument("--engine", default="patchright", choices=["patchright", "camoufox"])
     parser.add_argument("--limit", type=int, default=10, help="Max cells to scan in this run")
     parser.add_argument("--max-scrolls", type=int, default=default_pacing.max_scrolls_per_cell)

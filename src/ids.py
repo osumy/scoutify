@@ -9,7 +9,7 @@ import base64
 import re
 import struct
 from typing import Dict, Optional, Tuple
-from urllib.parse import unquote
+from urllib.parse import unquote, urlencode, urlsplit
 
 RE_FID = re.compile(r"(?:!1s|^)(0x[0-9a-fA-F]+:0x[0-9a-fA-F]+)")
 RE_FID_ANY = re.compile(r"\b(0x[0-9a-fA-F]+:0x[0-9a-fA-F]+)\b")
@@ -43,6 +43,30 @@ def fid_to_cid_and_place_id(fid: Optional[str]) -> Tuple[Optional[str], Optional
         return cid, place_id
     except (struct.error, ValueError):
         return cid, None
+
+
+def place_url(place: dict) -> Optional[str]:
+    """Keep place links or build one from a stable identifier, never from a viewport."""
+    url = (place.get("google_maps_url") or "").strip()
+    if url.startswith("/maps/"):
+        url = "https://www.google.com" + url
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        parts = None
+    if (parts and parts.scheme == "https"
+            and parts.netloc.lower() in {"www.google.com", "google.com", "maps.google.com"}
+            and (re.match(r"^/maps/place/[^/]+", parts.path)
+                 or (parts.path in ("/maps", "/maps/") and RE_CID_PARAM.search(url)))):
+        return url
+    cid = str(place.get("cid") or fid_to_cid_and_place_id(place.get("fid"))[0] or "")
+    if re.fullmatch(r"[1-9][0-9]{0,19}", cid):
+        return f"https://www.google.com/maps?cid={cid}"
+    pid = place.get("place_id")
+    if pid and re.fullmatch(r"[A-Za-z0-9_-]{15,}", pid) and place.get("title"):
+        query = urlencode({"api": 1, "query": place["title"], "query_place_id": pid})
+        return f"https://www.google.com/maps/search/?{query}"
+    return None
 
 
 def extract_place_identifiers(url: Optional[str]) -> Dict[str, Optional[str]]:

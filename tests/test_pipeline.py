@@ -14,9 +14,9 @@ from run_scout import decide_cell, process_queue, save_scan
 from scripts.extract_seed_db import extract_seed
 from src.browser import CellScanResult, ScoutBrowser, at_feed_end, has_limited_view, merge_rpc_and_dom
 from src.db import ScoutifyDB
-from src.eligibility import screen_candidate
+from src.eligibility import screen_candidate, usable_discovery
 from src.grid import generate_initial_grid
-from src.ids import fid_to_cid_and_place_id
+from src.ids import fid_to_cid_and_place_id, place_url
 from src.parser import extract_rpc_stats_and_places, parse_dom_feed_cards
 from src.seeds import count_in_cell, load_density_points
 
@@ -31,6 +31,7 @@ def fixture(n=1):
 def example(**changes):
     return dict({
         "title": "کافه سپید", "category": "کافه", "lat": 35.71, "lng": 51.39,
+        "google_maps_url": "https://www.google.com/maps/place/Sepid",
         "coord_source": "pin", "seen_organic": 1, "is_temp_closed": 0, "is_perm_closed": 0,
     }, **changes)
 
@@ -56,9 +57,21 @@ class ScreeningTests(unittest.TestCase):
             ({"lat": None}, "review_needed"),
             ({"coord_source": "viewport"}, "review_needed"),
             ({"seen_organic": 0}, "review_needed"),
+            ({"google_maps_url": None}, "review_needed"),
         ):
             with self.subTest(changes=changes):
                 self.assertEqual(screen_candidate(example(**changes))[0], expected)
+
+    def test_minimal_lead_and_link_fallbacks(self):
+        lead = example(category=None)
+        self.assertTrue(usable_discovery(lead))
+        for changes in ({"lat": float("nan")}, {"lng": None}, {"lat": 91}, {"coord_source": "viewport"},
+                        {"title": " "}, {"google_maps_url": None}, {"google_maps_url": "https://evil.com/maps/place/a"},
+                        {"is_sponsored": True}, {"organic_verified": False}):
+            self.assertFalse(usable_discovery(dict(lead, **changes)), changes)
+        self.assertEqual(place_url(dict(lead, google_maps_url="/maps/place/Sepid")), lead["google_maps_url"])
+        self.assertEqual(place_url({"fid": "0x1:0x2"}), "https://www.google.com/maps?cid=2")
+        self.assertIn("query_place_id=ChIJ123456789012345", place_url({"title": "a", "place_id": "ChIJ123456789012345"}))
 
     def test_localized_feed_signals(self):
         self.assertTrue(has_limited_view("x" * 8000 + "\nنمای محدودی از Google Maps را می‌بینید. بیشتر دیدن"))
@@ -174,6 +187,7 @@ class PipelineTests(unittest.TestCase):
             example(fid="0x1:0x7", source="rpc"),
             example(fid="0x1:0x8", is_sponsored=1),
             example(fid="0x1:0x9", lat=None, lng=None),
+            example(google_maps_url=None),
         )
         for _ in range(2):
             run_match(self.args)
@@ -181,7 +195,7 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual([r["fid"] for r in csv.DictReader(file)], ["0x1:0x1"])
             with self.output.with_name("out_review.csv").open(encoding="utf-8-sig") as file:
                 self.assertCountEqual([r["reason"] for r in csv.DictReader(file)],
-                                      ["unverified_coordinates"] * 2 + ["temporarily_closed", "unverified_organic"])
+                                      ["unverified_coordinates"] * 2 + ["temporarily_closed", "unverified_organic", "missing_place_url"])
             self.assertNotIn(b"2112345678", self.output.read_bytes())
             self.assertEqual(self.db.con.execute("SELECT SUM(phone_matched) FROM match_results").fetchone()[0], 1)
 
@@ -189,7 +203,7 @@ class PipelineTests(unittest.TestCase):
         self.seed_data(105)
         known = count_in_cell(load_density_points(self.seed), self.cell)
         self.assertEqual(known, 105)
-        result = CellScanResult("ok", raw_count=120, organic_count=120, in_bounds_count=87)
+        result = CellScanResult("ok", places=[example()], raw_count=120, organic_count=120, in_bounds_count=87, limited_view=True)
         self.assertEqual(decide_cell(self.cell, result, 0)[0], "split")
         result.in_bounds_count = 7
         self.assertEqual(decide_cell(self.cell, result, 4)[0], "retry_later")
@@ -221,19 +235,39 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(self.db.get_stats()["raw_places_total"], 0)
         self.assertEqual(self.db.get_stats()["cells"], {"pending": 1})
 
-    def test_limited_view_stops_queue(self):
+    def run_queue(self, result):
         self.seed_data()
         self.db.seed_cells(self.grid[:2])
         args = Namespace(**vars(self.args), init_grid=False, retry_failed=False, retry_limited=False,
                          retry_incomplete=False, delay_min=0, delay_max=0, max_scrolls=24, engine="patchright",
                          headful=False, wave=1, stats=False, dry_run=False, limit=3)
         browser = AsyncMock()
-        browser.scan_cell.return_value = CellScanResult("ok", organic_count=20, limited_view=True)
+        browser.scan_cell.return_value = result
         with patch("run_scout.ScoutBrowser", return_value=browser):
             asyncio.run(process_queue(args, self.db))
-        self.assertEqual(browser.scan_cell.await_count, 2)
-        self.assertEqual(self.db.get_stats()["cells"], {"retry_later": 2, "pending": 1})
         browser.close.assert_awaited_once()
+        return browser.scan_cell.await_count
+
+    def test_usable_limited_view_does_not_stop_or_requeue(self):
+        scan = CellScanResult("ok", places=[example()], organic_count=1, reached_end=True, limited_view=True)
+        self.assertEqual(self.run_queue(scan), 3)
+        self.assertEqual(self.db.get_stats()["cells"], {"done": 3})
+        self.assertEqual(self.db.get_stats()["limited_view_cells"], 3)
+        self.assertEqual(self.db.reset_cells_for_retry("limited"), 0)
+
+    def test_missing_link_retries_and_pauses(self):
+        scan = CellScanResult("ok", places=[example(google_maps_url=None)], organic_count=1,
+                              reached_end=True, limited_view=True)
+        self.assertEqual(self.run_queue(scan), 2)
+        self.assertEqual(self.db.get_stats()["cells"], {"retry_later": 2, "pending": 1})
+        self.assertEqual(self.db.get_stats()["incomplete_scroll_cells"], 2)
+        self.assertEqual(self.db.reset_cells_for_retry("limited"), 2)
+
+    def test_block_always_stops_even_with_usable_lead(self):
+        scan = CellScanResult("blocked", places=[example()], organic_count=1, limited_view=True, error="http_429")
+        self.assertEqual(self.run_queue(scan), 1)
+        self.assertEqual(self.db.get_stats()["raw_places_total"], 0)
+        self.assertEqual(self.db.get_stats()["cells"], {"retry_later": 1, "pending": 2})
 
     def test_scanner_detects_footer_and_changed_rpc(self):
         browser = ScoutBrowser()
@@ -261,5 +295,5 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(scan.reached_end)
         self.assertEqual(scan.parse_errors, 1)
         self.assertEqual(scan.in_bounds_count, 1)
-        self.assertEqual(decide_cell(self.cell, scan, 609), ("retry_later", "limited_view"))
+        self.assertEqual(decide_cell(self.cell, scan, 609), ("retry_later", "parse_errors"))
         page.remove_listener.assert_called_once()

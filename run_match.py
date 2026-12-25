@@ -14,6 +14,7 @@ from typing import List
 from config import DATA_DIR, SCOUTIFY_DB_PATH, SEED_DB_PATH
 from src.db import ScoutifyDB, utc_now_iso
 from src.eligibility import screen_candidate, valid_pin
+from src.ids import place_url
 from src.seeds import read_seed
 from src.matcher import SeedVenue, build_seed_spatial_index, match_place_against_seeds
 from src.normalizer import normalize_text, to_consonant_skeleton, to_phonetic
@@ -93,7 +94,9 @@ def reconcile(db: ScoutifyDB, args: argparse.Namespace, seeds: list[SeedVenue], 
     review_rows = []
     reasons = Counter()
 
-    for p in places:
+    for row in places:
+        p = dict(row)
+        p["google_maps_url"] = place_url(p)
         pin = valid_pin(p)
         out = match_place_against_seeds(
             title=p["title"] or "",

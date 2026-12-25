@@ -28,25 +28,28 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(asyncio.run(browser.inspect_limited_notice()), "sign_in_for_more_features")
         button.click.assert_awaited_once()
 
-    def test_pilot_stops_on_limited_and_preserves_hard_blocks(self):
+    def test_pilot_keeps_usable_limited_results_and_preserves_hard_blocks(self):
         probes = [("enghelab", 35.701, 51.3915, 16, "کافه", "fa")] * 2
         for status in ("ok", "blocked"):
             b = AsyncMock()
             b.scan_cell.return_value = CellScanResult(
                 status, limited_view=True, reached_end=True,
-                places=[{"fid": "0x1:0x2", "title": "C", "reviews_count": 0}],
+                places=[{"fid": "0x1:0x2", "title": "C", "reviews_count": 0,
+                         "lat": 35.701, "lng": 51.39, "coord_source": "pin"}],
+                organic_count=1,
             )
             b.inspect_limited_notice.return_value = "sign_in_for_more_features"
             with patch("scripts.run_pilot.ScoutBrowser", return_value=b):
                 result = asyncio.run(run_engine("patchright", probes, PacingConfig()))
-            self.assertEqual(len(result), 1)
+            self.assertEqual(len(result), 1 if status == "blocked" else 2)
             self.assertEqual(result[0].fields_present["reviews_count"], 1)
             self.assertEqual(result[0].fields_present["rating"], 0)
             if status == "blocked":
                 self.assertEqual(result[0].status, "blocked")
                 b.inspect_limited_notice.assert_not_awaited()
             else:
-                self.assertEqual(result[0].status, "limited_view")
+                self.assertEqual(result[0].status, "ok")
+                self.assertEqual(result[0].usable_count, 1)
                 self.assertEqual(result[0].limited_notice, "sign_in_for_more_features")
             b.close.assert_awaited_once()
 

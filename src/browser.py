@@ -21,7 +21,8 @@ from urllib.parse import quote_plus
 from loguru import logger
 
 from config import CONSENT_COOKIES, PacingConfig
-from src.ids import extract_coords_from_url, extract_place_identifiers, fid_to_cid_and_place_id, has_pin_coords
+from src.ids import extract_coords_from_url, extract_place_identifiers, fid_to_cid_and_place_id, has_pin_coords, place_url
+from src.eligibility import usable_discovery
 from src.normalizer import normalize_phone, normalize_text
 from src.parser import detect_closure_flags, extract_rpc_stats_and_places, parse_dom_feed_cards, safe_load_gmaps_json
 
@@ -172,6 +173,10 @@ class CellScanResult:
     scrolls_done: int = 0
     parse_errors: int = 0
     error: Optional[str] = None
+
+    @property
+    def usable_count(self) -> int:
+        return sum(usable_discovery(p) for p in self.places)
 
 
 def _norm_merge_title(title: Optional[str]) -> str:
@@ -398,7 +403,7 @@ class ScoutBrowser:
         return await self._page.evaluate(DOM_CARD_EXTRACT_JS)
 
     async def inspect_limited_notice(self) -> str:
-        """Only for a stopped pilot. Read the notice's own help dialog without signing in."""
+        """Read the pilot notice after the scan, without signing in."""
         try:
             notice = self._page.get_by_text(re.compile("limited view|نمای محدود", re.I)).first
             more = notice.get_by_role("button", name=re.compile("^(See more|Learn more|بیشتر دیدن)$", re.I))
@@ -584,7 +589,6 @@ class ScoutBrowser:
                         tail = info.get("textTail", "")
                         if has_limited_view(tail):
                             limited_view = True
-                            break
                         if at_feed_end(tail):
                             reached_end = True
                             break
@@ -657,14 +661,14 @@ class ScoutBrowser:
             # Valid JSON without any recognizable records may be a changed RPC schema.
             parse_errors += 1
         merged = merge_rpc_and_dom(rpc_places, dom_places)
+        for place in merged:
+            place["google_maps_url"] = place_url(place)
         organic = [p for p in merged if p["organic_verified"]]
         lat_min, lat_max = float(cell["lat_min"]), float(cell["lat_max"])
         lng_min, lng_max = float(cell["lng_min"]), float(cell["lng_max"])
         in_bounds = [
             p for p in organic
-            if p.get("lat") is not None
-            and p.get("lng") is not None
-            and p.get("coord_source") != "viewport"
+            if usable_discovery(p)
             and lat_min <= float(p["lat"]) <= lat_max
             and lng_min <= float(p["lng"]) <= lng_max
         ]

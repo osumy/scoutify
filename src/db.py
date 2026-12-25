@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
-from src.ids import extract_coords_from_url, fid_to_cid_and_place_id, has_pin_coords
+from src.ids import extract_coords_from_url, fid_to_cid_and_place_id, has_pin_coords, place_url
 
 
 def utc_now_iso() -> str:
@@ -231,7 +231,7 @@ class ScoutifyDB:
                 UPDATE cells SET status='pending', attempts=0, updated_at=?
                 WHERE (status IN ('done', 'capped_max_zoom') AND reached_end = 0)
                    OR (status IN ('retry_later','failed') AND last_error IN
-                       ('empty_feed','parse_errors','incomplete_scroll','dom_unavailable'))
+                       ('empty_feed','parse_errors','incomplete_scroll','dom_unavailable','missing_discovery_fields'))
                 """,
                 (now,),
             )
@@ -239,7 +239,7 @@ class ScoutifyDB:
             cur = self.con.execute(
                 """
                 UPDATE cells SET status='pending', attempts=0, limited_view=0, updated_at=?
-                WHERE limited_view = 1 AND status != 'split'
+                WHERE limited_view = 1 AND status IN ('failed', 'retry_later')
                 """,
                 (now,),
             )
@@ -342,7 +342,7 @@ class ScoutifyDB:
                 "is_perm_closed": int(bool(p.get("is_perm_closed"))),
                 "is_temp_closed": int(bool(p.get("is_temp_closed"))),
                 "is_sponsored_only": int(sponsored), "seen_organic": int(verified),
-                "google_maps_url": p.get("google_maps_url") or (f"https://www.google.com/maps?cid={cid}" if cid else None),
+                "google_maps_url": place_url(p),
                 "source_cell_id": cell_id, "source_keyword": keyword, "source_hl": hl,
                 "first_seen_at": now, "last_seen_at": now,
             }
@@ -404,7 +404,7 @@ class ScoutifyDB:
         incomplete_scroll = self.con.execute(
             """SELECT COUNT(*) FROM cells WHERE (status IN ('done', 'capped_max_zoom') AND reached_end = 0)
                OR (status IN ('failed','retry_later') AND last_error IN
-                   ('empty_feed','parse_errors','incomplete_scroll','dom_unavailable'))"""
+                   ('empty_feed','parse_errors','incomplete_scroll','dom_unavailable','missing_discovery_fields'))"""
         ).fetchone()[0]
         capped_cells = self.con.execute(
             "SELECT COUNT(*) FROM cells WHERE status = 'capped_max_zoom' OR (status = 'done' AND hit_cap = 1)"

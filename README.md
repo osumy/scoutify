@@ -20,7 +20,7 @@ A zero-login, Adaptive Quadtree discovery pipeline designed to systematically ex
   - **Viewport-bleed protection:** Uses local pin counts and seed density to avoid subdividing sparse cells on feed size alone.
   - **Single-place redirect handling:** Extracts venues directly when Google skips `div[role="feed"]` and redirects to `/maps/place/...`.
   - **Localized end-of-list + RPC-aware scrolling:** Handles both Persian and English end markers, waits for pagination RPCs before counting static stalls, and tracks `incomplete_scroll_cells` and `capped_max_zoom_cells`.
-  - **Fail-fast circuit breaker:** Halts cleanly and checkpoints `retry_later` / `failed` (with `MAX_CELL_ATTEMPTS`) on HTTP `429`/`503`, `/sorry/index`, CAPTCHA iframes, consent redirect loops, consecutive `limited_view` responses, or consecutive empty feeds.
+  - **Fail-fast circuit breaker:** Halts cleanly and checkpoints `retry_later` / `failed` (with `MAX_CELL_ATTEMPTS`) on HTTP `429`/`503`, `/sorry/index`, CAPTCHA iframes, consent redirect loops, consecutive feeds with no usable leads, or consecutive parse errors. A `limited_view` notice alone does not stop a scan while usable leads (`title`, verified `pin` coordinates, and valid place link) are captured.
   - **Realistic resource loading:** Blocks only `media` (never blanket-blocking `font` or `image`).
 - **Spatial-Indexed Multi-Way Reconciliation (`run_match.py`):** Matches discovered venues against your database (`businesses_venue`, UUID `venue_id`) using cleaned Persian/English normalization (preserving distinctive venue nouns like `کتاب`, `باغ`, `گالری`, `تهران`), cross-script phonetic bridging (`و` ↔ `oo`/`ou`/`o`/`u`, silent trailing `ه` ↔ `-e`/`-eh`), guarded token containment, and a stdlib spatial hash bucket (~20–50× faster than naive loops):
   - `matched_approved` — already active & approved in DB
@@ -142,7 +142,7 @@ The default grid has 178 cells per keyword and 890 for all five queries. A valid
 - At least 95 active approved or pending seed venues inside the cell.
 - At least 60 local pins and 115 verified organic results, or 95 verified results with no end marker.
 
-A dense cell at zoom 18 is recorded as `capped_max_zoom`. Treat these cells as coverage warnings. Incomplete sparse feeds, parsing failures, missing DOM evidence, unexpected empty results and limited views are retried up to three attempts. A block stops the batch immediately. Two consecutive limited views pause it. Check the source before retrying. Old incomplete or unexpectedly empty completed cells return to the retry queue on first migration. The database keeps partial discoveries, so a CSV can be useful before coverage is complete.
+A dense cell at zoom 18 is recorded as `capped_max_zoom`. Treat these cells as coverage warnings. Incomplete sparse feeds, parsing failures, missing DOM evidence, unexpected empty results, and feeds missing usable discovery fields (`title`, verified `pin`, and valid place link) are retried up to three attempts. A `limited_view` notice is logged and flagged on the cell, but does not stop or requeue a scan as long as usable leads are captured. A hard block stops the batch immediately; two consecutive feeds with no usable leads or five consecutive parse errors pause it. `--retry-limited` resets only failed or retryable `limited_view` cells (never already-`done` or `capped_max_zoom` ones). Old incomplete or unexpectedly empty completed cells return to the retry queue on first migration. The database keeps partial discoveries, so a CSV can be useful before coverage is complete.
 
 ### 4. Reconcile Against Your Database
 
@@ -164,7 +164,7 @@ python -m unittest discover -s tests -v
 
 ## Live validation
 
-Use the pilot to diagnose a single session. It shares the production scanner. A `limited_view` notice can appear at the bottom of a long Google Maps feed even when RPC calls succeed. The pilot stops at this notice and excludes partial probes from keyword comparisons. Inspect `pilot_results/` for the status of each probe.
+Use the pilot to diagnose a single session. It shares the production scanner. A `limited_view` notice can appear at the bottom of a long Google Maps feed even when RPC calls succeed. The pilot keeps scanning as long as usable leads (`title`, verified `pin`, and valid place link) are captured, records the notice dialog, and pauses only on hard blocks, consecutive feeds with no usable leads, or consecutive parse errors. Inspect `pilot_results/` for the status of each probe.
 
 - `limited_notice=sign_in_for_more_features` means the notice opened a dialog about signing in for features such as reviews and photos. The pilot does not sign in. The dialog alone does not establish a block, a cause for missing records or a guarantee of complete results after login.
 - `observed_unique_fids` includes partial probes. `total_unique_fids` counts only completed probes. Per-probe `fields_present` counts parsed values, including zero, and `verified_in_bounds` counts organic pins within the probe rectangle.

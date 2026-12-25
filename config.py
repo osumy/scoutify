@@ -70,4 +70,3 @@ class PacingConfig:
     consent_redirect_limit: int = 3
     empty_feeds_trip_limit: int = 2
     parse_errors_trip_limit: int = 5
-    limited_view_trip_limit: int = 2

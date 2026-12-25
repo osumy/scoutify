@@ -62,11 +62,14 @@ class ProbeResult:
     limited_notice: str | None
     fields_present: Dict[str, int]
     verified_in_bounds: int
+    usable_count: int
 
 
 async def run_engine(engine: str, probes: List[tuple], pacing: PacingConfig) -> List[ProbeResult]:
     """Exercise the production scanner so the pilot sees the same blocks and ad flags."""
     results = []
+    empty_streak = 0
+    parse_streak = 0
     browser = ScoutBrowser(engine=engine, pacing=pacing)
     try:
         await browser.start()
@@ -85,9 +88,9 @@ async def run_engine(engine: str, probes: List[tuple], pacing: PacingConfig) -> 
             status = scan.status
             notice = None
             if scan.limited_view and status not in ("blocked", "error"):
-                status = "limited_view"
                 notice = await browser.inspect_limited_notice()
-            if status == "ok" and (scan.error or scan.parse_errors or not scan.reached_end or not scan.organic_count):
+            usable = scan.usable_count
+            if status in ("ok", "single_place") and (scan.error or scan.parse_errors or not scan.reached_end or not usable):
                 status = "incomplete"
             fids = sorted({p["fid"] for p in scan.places if p.get("fid")})
             results.append(ProbeResult(
@@ -102,13 +105,17 @@ async def run_engine(engine: str, probes: List[tuple], pacing: PacingConfig) -> 
                 notes=scan.error or f"parse_errors={scan.parse_errors}",
                 limited_notice=notice,
                 verified_in_bounds=scan.in_bounds_count,
+                usable_count=usable,
                 fields_present={
                     key: sum(p.get(key) is not None and p.get(key) != "" for p in scan.places)
-                    for key in ("title", "category", "lat", "lng", "phone_norm", "rating", "reviews_count")
+                    for key in ("title", "category", "lat", "lng", "google_maps_url", "phone_norm", "rating", "reviews_count")
                 },
             ))
-            print(f"  {status} organic={scan.organic_count} end={scan.reached_end}")
-            if scan.status == "blocked" or scan.limited_view:
+            print(f"  {status} usable={usable} limited={scan.limited_view} end={scan.reached_end}")
+            empty_streak = empty_streak + 1 if not usable and (scan.status in ("ok", "single_place") or scan.limited_view) else 0
+            parse_streak = parse_streak + scan.parse_errors if scan.parse_errors else 0
+            if (scan.status == "blocked" or empty_streak >= pacing.empty_feeds_trip_limit
+                    or parse_streak >= pacing.parse_errors_trip_limit):
                 break
     finally:
         await browser.close()
