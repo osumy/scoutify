@@ -20,7 +20,7 @@ from urllib.parse import quote_plus
 from loguru import logger
 
 from config import CONSENT_COOKIES, PacingConfig
-from src.ids import extract_coords_from_url, extract_place_identifiers
+from src.ids import extract_coords_from_url, extract_place_identifiers, has_pin_coords
 from src.parser import extract_rpc_stats_and_places, parse_dom_feed_cards, safe_load_gmaps_json
 
 END_OF_LIST_MARKERS = (
@@ -29,6 +29,106 @@ END_OF_LIST_MARKERS = (
     "به پایان فهرست رسیدید",
     "پایان فهرست",
 )
+
+# Shared multi-signal DOM card extractor (used by both ScoutBrowser and run_pilot.py).
+# Deliberately checks badge text ONLY on non-title elements so venues whose names
+# contain words like "Ad" or "تبلیغ" are not misclassified as sponsored ads.
+DOM_CARD_EXTRACT_JS = """() => {
+    const out = [];
+    const adLabels = new Set([
+        "sponsored", "ad", "ads",
+        "تبلیغ", "تبلیغات", "آگهی", "اگهی",
+        "حمایت شده", "مورد حمایت مالی", "حمایت مالی",
+    ]);
+    const normLabel = (s) => (s || "")
+        .toLowerCase()
+        .replace(/[\\u200c\\u200b-\\u200f\\u0640\\u064b-\\u065f]/g, " ")
+        .replace(/ي/g, "ی")
+        .replace(/ك/g, "ک")
+        .replace(/[آأإ]/g, "ا")
+        .replace(/\\s+/g, " ")
+        .trim();
+
+    const links = document.querySelectorAll("div[role='feed'] a[href*='/maps/place/']");
+    for (const a of links) {
+        const card = a.closest("div[role='article']") || a.parentElement?.parentElement || a;
+        const txt = (card?.innerText || "").trim();
+        const aria = a.getAttribute("aria-label") || "";
+        const href = a.getAttribute("href") || "";
+        const titleEl = card?.querySelector(".qBF1Pd, h1, h2, h3");
+        const titleNorm = normLabel(aria || titleEl?.innerText || "");
+
+        // Signal 1: Explicit ad attributes / tracking links / known badge class
+        const hasAdAttrOrLink = Boolean(
+            card?.querySelector(
+                "[data-ad], [data-is-ad='true'], a[href*='/aclk'], a[href*='adurl='], " +
+                "[aria-label*='Sponsored' i], [aria-label*='تبلیغ'], [aria-label*='آگهی'], " +
+                "[aria-label*='حمایت'], span.jHLihd"
+            )
+        );
+
+        // Signal 2: Exact normalized label on any badge/span/div outside the title element
+        let hasExactAdBadgeText = false;
+        if (!hasAdAttrOrLink && card) {
+            const candidates = card.querySelectorAll("span, div[role='note'], div[aria-label], b, strong, small");
+            for (const el of candidates) {
+                if (titleEl && (el === titleEl || titleEl.contains(el) || el.contains(titleEl))) continue;
+                const elText = normLabel(el.innerText);
+                if (elText && elText.length <= 24 && adLabels.has(elText) && elText !== titleNorm) {
+                    hasExactAdBadgeText = true;
+                    break;
+                }
+                const elAria = normLabel(el.getAttribute("aria-label"));
+                if (elAria && adLabels.has(elAria)) {
+                    hasExactAdBadgeText = true;
+                    break;
+                }
+            }
+        }
+
+        // Signal 3: First standalone short line in card text (before title) matches ad badge
+        const lines = txt.split("\\n").map(s => s.trim()).filter(Boolean);
+        const firstLineNorm = lines.length > 0 ? normLabel(lines[0]) : "";
+        const hasTopLineBadge = lines.length > 1 && adLabels.has(firstLineNorm) && firstLineNorm !== titleNorm;
+
+        // Signal 4: Card-level aria-label marker
+        const cardAriaNorm = normLabel(card?.getAttribute?.("aria-label"));
+        const hasCardAriaAd = Boolean(
+            cardAriaNorm && (
+                cardAriaNorm.includes("sponsored") ||
+                cardAriaNorm.includes("تبلیغ") ||
+                cardAriaNorm.includes("اگهی")
+            )
+        );
+
+        const isSponsored = hasAdAttrOrLink || hasExactAdBadgeText || hasTopLineBadge || hasCardAriaAd;
+        const lower = txt.toLowerCase();
+        const isPermClosed = lower.includes("permanently closed") || txt.includes("بسته شده به صورت دائمی") || txt.includes("دائماً بسته");
+        const isTempClosed = lower.includes("temporarily closed") || txt.includes("بسته شده موقتاً") || txt.includes("موقتاً بسته");
+
+        let category = null;
+        let address = null;
+        for (const ln of lines) {
+            if (ln.includes("·")) {
+                const parts = ln.split("·").map(s => s.trim()).filter(Boolean);
+                if (!category && parts.length >= 1) category = parts[0];
+                if (!address && parts.length >= 2) address = parts[parts.length - 1];
+                break;
+            }
+        }
+        out.push({
+            title: aria || titleEl?.innerText?.trim() || (hasTopLineBadge ? lines[1] : lines[0]) || "",
+            href,
+            category,
+            address,
+            raw_text: txt.slice(0, 600),
+            is_sponsored: isSponsored,
+            is_perm_closed: isPermClosed,
+            is_temp_closed: isTempClosed,
+        });
+    }
+    return out;
+}"""
 
 
 @dataclass
@@ -45,35 +145,73 @@ class CellScanResult:
     error: Optional[str] = None
 
 
+def _norm_merge_title(title: Optional[str]) -> str:
+    return " ".join((title or "").strip().lower().split())
+
+
+def _approx_close(lat1: Optional[float], lng1: Optional[float], lat2: Optional[float], lng2: Optional[float]) -> bool:
+    """Rough ~45m proximity check used solely for linking ID-less DOM cards to RPC entries."""
+    if None in (lat1, lng1, lat2, lng2):
+        return False
+    return abs(float(lat1) - float(lat2)) <= 0.0004 and abs(float(lng1) - float(lng2)) <= 0.0005
+
+
 def merge_rpc_and_dom(
     rpc_places: List[Dict[str, Any]],
     dom_places: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """Merges RPC + DOM captures keyed by `fid` / `place_id`.
+    """Merges RPC + DOM captures keyed by `fid`, `place_id`, or close title+coord alias.
 
     Organic-wins rule: if ANY DOM card for a venue is explicitly organic
     (`is_sponsored == 0`), the venue is treated as organic even if it also ran a
     sponsored ad at the top of the same feed.
     """
     merged: Dict[str, Dict[str, Any]] = {}
+    fid_to_key: Dict[str, str] = {}
+    pid_to_key: Dict[str, str] = {}
+    title_to_keys: Dict[str, List[str]] = {}
     dom_seen_organic: Set[str] = set()
     dom_seen_sponsored: Set[str] = set()
 
-    def _key(p: Dict[str, Any]) -> str:
+    def _register_aliases(k: str, p: Dict[str, Any]) -> None:
         fid = (p.get("fid") or "").lower()
+        pid = p.get("place_id") or ""
+        ntitle = _norm_merge_title(p.get("title"))
+        if fid:
+            fid_to_key[fid] = k
+        if pid:
+            pid_to_key[pid] = k
+        if ntitle:
+            keys = title_to_keys.setdefault(ntitle, [])
+            if k not in keys:
+                keys.append(k)
+
+    def _resolve_key(p: Dict[str, Any]) -> str:
+        fid = (p.get("fid") or "").lower()
+        pid = p.get("place_id") or ""
+        ntitle = _norm_merge_title(p.get("title"))
+        if fid and fid in fid_to_key:
+            return fid_to_key[fid]
+        if pid and pid in pid_to_key:
+            return pid_to_key[pid]
+        # Secondary fallback: same normalized title within ~45m (only when at least one side lacks fid)
+        if ntitle and ntitle in title_to_keys and p.get("lat") is not None and p.get("lng") is not None:
+            for existing_k in title_to_keys[ntitle]:
+                cur = merged[existing_k]
+                cur_fid = (cur.get("fid") or "").lower()
+                if (not fid or not cur_fid) and _approx_close(cur.get("lat"), cur.get("lng"), p.get("lat"), p.get("lng")):
+                    return existing_k
         if fid:
             return fid
-        pid = p.get("place_id") or ""
         if pid:
             return pid
-        t = (p.get("title") or "").strip().lower()
         lat = f"{p.get('lat', 0):.5f}" if p.get("lat") is not None else "0"
         lng = f"{p.get('lng', 0):.5f}" if p.get("lng") is not None else "0"
-        return f"fallback:{t}:{lat}:{lng}"
+        return f"fallback:{ntitle}:{lat}:{lng}"
 
     for src_name, src in (("rpc", rpc_places), ("dom", dom_places)):
         for p in src:
-            k = _key(p)
+            k = _resolve_key(p)
             if src_name == "dom":
                 if p.get("is_sponsored"):
                     dom_seen_sponsored.add(k)
@@ -87,7 +225,11 @@ def merge_rpc_and_dom(
                 for field_name in ("fid", "cid", "place_id", "kgmid", "title", "category", "address_snippet", "google_maps_url"):
                     if not cur.get(field_name) and p.get(field_name):
                         cur[field_name] = p[field_name]
-                if (cur.get("lat") is None or cur.get("coord_source") == "viewport") and p.get("lat") is not None and p.get("coord_source") != "viewport":
+                if (
+                    (cur.get("lat") is None or cur.get("coord_source") == "viewport")
+                    and p.get("lat") is not None
+                    and p.get("coord_source") != "viewport"
+                ):
                     cur["lat"], cur["lng"] = p["lat"], p["lng"]
                     cur["coord_source"] = p.get("coord_source", "pin")
                 if p.get("rating") is not None:
@@ -96,6 +238,7 @@ def merge_rpc_and_dom(
                     cur["reviews_count"] = p["reviews_count"]
                 cur["is_perm_closed"] = max(int(cur.get("is_perm_closed") or 0), int(p.get("is_perm_closed") or 0))
                 cur["is_temp_closed"] = max(int(cur.get("is_temp_closed") or 0), int(p.get("is_temp_closed") or 0))
+            _register_aliases(k, merged[k])
 
     for k, cur in merged.items():
         if k in dom_seen_organic:
@@ -202,56 +345,12 @@ class ScoutBrowser:
             self._browser = None
 
     async def _extract_dom_cards(self) -> List[Dict[str, Any]]:
-        return await self._page.evaluate(
-            """() => {
-                const out = [];
-                const links = document.querySelectorAll("div[role='feed'] a[href*='/maps/place/']");
-                for (const a of links) {
-                    const card = a.closest("div[role='article']") || a.parentElement?.parentElement || a;
-                    const txt = (card?.innerText || "").trim();
-                    const lower = txt.toLowerCase();
-                    const aria = a.getAttribute("aria-label") || "";
-                    const href = a.getAttribute("href") || "";
-                    const hasAdBadge = Boolean(
-                        card?.querySelector("[aria-label*='Sponsored'], [aria-label*='تبلیغ'], span.jHLihd")
-                    );
-                    const topBadgeText = (card?.querySelector("h1, h2, h3, .qBF1Pd, span")?.innerText || "").trim().toLowerCase();
-                    const isSponsored =
-                        hasAdBadge ||
-                        topBadgeText === "sponsored" ||
-                        topBadgeText === "ad" ||
-                        topBadgeText === "تبلیغ" ||
-                        topBadgeText === "آگهی";
-                    const isPermClosed = lower.includes("permanently closed") || txt.includes("بسته شده به صورت دائمی") || txt.includes("دائماً بسته");
-                    const isTempClosed = lower.includes("temporarily closed") || txt.includes("بسته شده موقتاً") || txt.includes("موقتاً بسته");
-                    const lines = txt.split("\\n").map(s => s.trim()).filter(Boolean);
-                    let category = null;
-                    let address = null;
-                    for (const ln of lines) {
-                        if (ln.includes("·")) {
-                            const parts = ln.split("·").map(s => s.trim()).filter(Boolean);
-                            if (!category && parts.length >= 1) category = parts[0];
-                            if (!address && parts.length >= 2) address = parts[parts.length - 1];
-                            break;
-                        }
-                    }
-                    out.push({
-                        title: aria || lines[0] || "",
-                        href,
-                        category,
-                        address,
-                        is_sponsored: isSponsored,
-                        is_perm_closed: isPermClosed,
-                        is_temp_closed: isTempClosed,
-                    });
-                }
-                return out;
-            }"""
-        )
+        return await self._page.evaluate(DOM_CARD_EXTRACT_JS)
 
-    async def scan_cell(self, cell: Dict[str, Any], max_scrolls: int = 24) -> CellScanResult:
+    async def scan_cell(self, cell: Dict[str, Any], max_scrolls: Optional[int] = None) -> CellScanResult:
         await self.ensure_healthy()
         page = self._page
+        effective_max_scrolls = self.pacing.max_scrolls_per_cell if max_scrolls is None else max_scrolls
 
         rpc_places: List[Dict[str, Any]] = []
         rpc_responses = 0
@@ -348,11 +447,13 @@ class ScoutBrowser:
                 ids = extract_place_identifiers(page.url)
                 lat, lng = extract_coords_from_url(page.url)
                 title = await page.evaluate("() => (document.querySelector('h1')?.innerText || '').trim()")
+                coord_source = "pin" if has_pin_coords(page.url) else ("viewport" if lat is not None else "none")
                 dom_places = [{
                     **ids,
                     "title": title or None,
                     "lat": lat,
                     "lng": lng,
+                    "coord_source": coord_source,
                     "google_maps_url": page.url,
                     "is_sponsored": 0,
                     "source": "single_place",
@@ -368,15 +469,22 @@ class ScoutBrowser:
                 if not feed_found:
                     body_head = (await page.evaluate("() => (document.body?.innerText || '').slice(0, 1200).toLowerCase()"))
                     no_res = any(k in body_head for k in ("can't find", "no results", "نتیجه‌ای یافت نشد", "هیچ نتیجه‌ای"))
-                    if not no_res and not rpc_places:
-                        status = "error"
-                        error_msg = "feed_not_loaded"
+                    if not no_res:
+                        if not rpc_places:
+                            status = "error"
+                            error_msg = "feed_not_loaded"
+                        else:
+                            error_msg = "dom_unavailable"
                 else:
+                    # Capture initial DOM cards (including top sponsored listings) BEFORE scrolling
+                    # so virtualized feeds cannot drop their ad badges off-screen.
+                    dom_places.extend(parse_dom_feed_cards(await self._extract_dom_cards()))
+
                     last_height = -1
                     last_pg_rpc = -1
                     static_hits = 0
 
-                    for _ in range(max_scrolls):
+                    for _ in range(effective_max_scrolls):
                         if block_reason:
                             break
                         info = await page.evaluate(
@@ -403,6 +511,9 @@ class ScoutBrowser:
                             wait_s += 1.0
                         await asyncio.sleep(wait_s)
 
+                        # Incremental snapshot so mid-feed ad/organic badges are retained
+                        dom_places.extend(parse_dom_feed_cards(await self._extract_dom_cards()))
+
                         h = await page.evaluate(
                             "() => document.querySelector('div[role=\"feed\"]')?.scrollHeight || 0"
                         )
@@ -415,8 +526,7 @@ class ScoutBrowser:
                             last_height = h
                             last_pg_rpc = pagination_rpc_count
 
-                    dom_raw = await self._extract_dom_cards()
-                    dom_places = parse_dom_feed_cards(dom_raw)
+                    dom_places.extend(parse_dom_feed_cards(await self._extract_dom_cards()))
 
             if await page.locator("iframe[src*='recaptcha']").count() > 0:
                 status = "blocked"

@@ -24,8 +24,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from config import DEFAULT_SQL_DUMP_PATH, SEED_DB_PATH, TEHRAN_BBOX
+from src.normalizer import normalize_phone
 
-DIGIT_TRANS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 COPY_RE = re.compile(r"^COPY public\.([a-zA-Z0-9_]+) \(([^)]+)\) FROM stdin;$")
 TARGET_TABLES = {
     "businesses_business",
@@ -48,21 +48,6 @@ def unescape_pg_field(val: str) -> Optional[str]:
     )
 
 
-def normalize_phone(raw: Optional[str]) -> Optional[str]:
-    if not raw:
-        return None
-    digits = re.sub(r"\D+", "", raw.translate(DIGIT_TRANS))
-    if not digits:
-        return None
-    if digits.startswith("0098"):
-        digits = digits[4:]
-    elif digits.startswith("98") and len(digits) > 10:
-        digits = digits[2:]
-    if digits.startswith("0") and len(digits) >= 10:
-        digits = digits[1:]
-    return digits if len(digits) >= 7 else None
-
-
 def to_float(val: Optional[str]) -> Optional[float]:
     if val is None or val == "":
         return None
@@ -81,7 +66,10 @@ def to_int(val: Optional[str]) -> Optional[int]:
         return None
 
 
-def iter_copy_blocks(sql_path: Path) -> Iterator[Tuple[str, List[str], Iterator[Dict[str, Optional[str]]]]]:
+def iter_copy_blocks(
+    sql_path: Path,
+    malformed_counts: Optional[Dict[str, int]] = None,
+) -> Iterator[Tuple[str, List[str], Iterator[Dict[str, Optional[str]]]]]:
     with sql_path.open("r", encoding="utf-8", errors="replace") as fh:
         while True:
             line = fh.readline()
@@ -110,6 +98,8 @@ def iter_copy_blocks(sql_path: Path) -> Iterator[Tuple[str, List[str], Iterator[
                     break
                 parts = stripped.split("\t")
                 if len(parts) != len(cols):
+                    if malformed_counts is not None:
+                        malformed_counts[table] = malformed_counts.get(table, 0) + 1
                     continue
                 rows.append({c: unescape_pg_field(v) for c, v in zip(cols, parts)})
             yield table, cols, iter(rows)
@@ -123,8 +113,9 @@ def extract_seed(sql_path: Path, out_db: Path) -> None:
     venues: Dict[str, dict] = {}
     venue_types: Dict[str, List[str]] = {}
     addresses: Dict[str, dict] = {}
+    malformed_counts: Dict[str, int] = {}
 
-    for table, _cols, rows in iter_copy_blocks(sql_path):
+    for table, _cols, rows in iter_copy_blocks(sql_path, malformed_counts=malformed_counts):
         if table == "businesses_business":
             for r in rows:
                 if r.get("kind") != "venue":
@@ -174,101 +165,109 @@ def extract_seed(sql_path: Path, out_db: Path) -> None:
                 }
 
     out_db.parent.mkdir(parents=True, exist_ok=True)
-    if out_db.exists():
-        out_db.unlink()
+    tmp_db = out_db.with_suffix(out_db.suffix + ".tmp")
+    if tmp_db.exists():
+        tmp_db.unlink()
 
-    con = sqlite3.connect(out_db)
-    cur = con.cursor()
-    cur.execute(
-        """
-        CREATE TABLE seed_venues (
-            venue_id TEXT PRIMARY KEY,
-            legacy_id INTEGER,
-            name TEXT NOT NULL,
-            lat REAL,
-            lng REAL,
-            coord_source TEXT,
-            city TEXT,
-            province TEXT,
-            district TEXT,
-            neighborhood TEXT,
-            venue_types TEXT,
-            location_type TEXT,
-            phone_norm TEXT,
-            moderation_status TEXT,
-            is_active INTEGER,
-            google_rating REAL,
-            google_reviews_count INTEGER,
-            in_tehran_bbox INTEGER
-        )
-        """
-    )
-
-    min_lat, min_lng, max_lat, max_lng = TEHRAN_BBOX
-    inserted = 0
-    in_bbox_count = 0
-    status_counts: Dict[str, int] = {}
-
-    for vid, biz in businesses.items():
-        v = venues.get(vid, {})
-        addr = addresses.get(vid, {})
-
-        # Prefer geocoded cafes_cafeaddress coords, LEFT JOIN fallback to businesses_venue
-        if addr.get("lat") is not None and addr.get("lng") is not None:
-            lat, lng, coord_source = addr["lat"], addr["lng"], "cafeaddress"
-        elif v.get("lat") is not None and v.get("lng") is not None:
-            lat, lng, coord_source = v["lat"], v["lng"], "venue"
-        else:
-            lat, lng, coord_source = None, None, "none"
-
-        in_bbox = (
-            1
-            if (
-                lat is not None
-                and lng is not None
-                and min_lat <= lat <= max_lat
-                and min_lng <= lng <= max_lng
-            )
-            else 0
-        )
-        if in_bbox:
-            in_bbox_count += 1
-
-        st = biz["moderation_status"]
-        status_counts[st] = status_counts.get(st, 0) + 1
-
-        vtypes = ",".join(sorted(set(venue_types.get(vid, [])))) or None
+    con = sqlite3.connect(tmp_db)
+    try:
+        cur = con.cursor()
         cur.execute(
             """
-            INSERT INTO seed_venues VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            """,
-            (
-                vid,
-                v.get("legacy_id"),
-                biz["name"],
-                lat,
-                lng,
-                coord_source,
-                addr.get("city") or v.get("city"),
-                addr.get("province"),
-                addr.get("district"),
-                addr.get("neighborhood") or v.get("neighborhood"),
-                vtypes,
-                v.get("location_type"),
-                biz["phone_norm"],
-                st,
-                biz["is_active"],
-                v.get("google_rating"),
-                v.get("google_reviews_count"),
-                in_bbox,
-            ),
+            CREATE TABLE seed_venues (
+                venue_id TEXT PRIMARY KEY,
+                legacy_id INTEGER,
+                name TEXT NOT NULL,
+                lat REAL,
+                lng REAL,
+                coord_source TEXT,
+                city TEXT,
+                province TEXT,
+                district TEXT,
+                neighborhood TEXT,
+                venue_types TEXT,
+                location_type TEXT,
+                phone_norm TEXT,
+                moderation_status TEXT,
+                is_active INTEGER,
+                google_rating REAL,
+                google_reviews_count INTEGER,
+                in_tehran_bbox INTEGER
+            )
+            """
         )
-        inserted += 1
 
-    cur.execute("CREATE INDEX idx_seed_coords ON seed_venues(in_tehran_bbox, lat, lng)")
-    cur.execute("CREATE INDEX idx_seed_status ON seed_venues(moderation_status, is_active)")
-    con.commit()
-    con.close()
+        min_lat, min_lng, max_lat, max_lng = TEHRAN_BBOX
+        inserted = 0
+        in_bbox_count = 0
+        status_counts: Dict[str, int] = {}
+
+        for vid, biz in businesses.items():
+            v = venues.get(vid, {})
+            addr = addresses.get(vid, {})
+
+            # Prefer geocoded cafes_cafeaddress coords, LEFT JOIN fallback to businesses_venue
+            if addr.get("lat") is not None and addr.get("lng") is not None:
+                lat, lng, coord_source = addr["lat"], addr["lng"], "cafeaddress"
+            elif v.get("lat") is not None and v.get("lng") is not None:
+                lat, lng, coord_source = v["lat"], v["lng"], "venue"
+            else:
+                lat, lng, coord_source = None, None, "none"
+
+            in_bbox = (
+                1
+                if (
+                    lat is not None
+                    and lng is not None
+                    and min_lat <= lat <= max_lat
+                    and min_lng <= lng <= max_lng
+                )
+                else 0
+            )
+            if in_bbox:
+                in_bbox_count += 1
+
+            st = biz["moderation_status"]
+            status_counts[st] = status_counts.get(st, 0) + 1
+
+            vtypes = ",".join(sorted(set(venue_types.get(vid, [])))) or None
+            cur.execute(
+                """
+                INSERT INTO seed_venues VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    vid,
+                    v.get("legacy_id"),
+                    biz["name"],
+                    lat,
+                    lng,
+                    coord_source,
+                    addr.get("city") or v.get("city"),
+                    addr.get("province"),
+                    addr.get("district"),
+                    addr.get("neighborhood") or v.get("neighborhood"),
+                    vtypes,
+                    v.get("location_type"),
+                    biz["phone_norm"],
+                    st,
+                    biz["is_active"],
+                    v.get("google_rating"),
+                    v.get("google_reviews_count"),
+                    in_bbox,
+                ),
+            )
+            inserted += 1
+
+        cur.execute("CREATE INDEX idx_seed_coords ON seed_venues(in_tehran_bbox, lat, lng)")
+        cur.execute("CREATE INDEX idx_seed_status ON seed_venues(moderation_status, is_active)")
+        con.commit()
+        con.close()
+        tmp_db.replace(out_db)
+    except Exception:
+        con.close()
+        if tmp_db.exists():
+            tmp_db.unlink()
+        raise
 
     size_kb = out_db.stat().st_size / 1024
     print(f"Done: {inserted} venues written to {out_db} ({size_kb:.1f} KB)")
@@ -276,6 +275,8 @@ def extract_seed(sql_path: Path, out_db: Path) -> None:
     print(f"Moderation statuses: {status_counts}")
     print(f"Venues with normalized phone: {sum(1 for b in businesses.values() if b['phone_norm'])}")
     print(f"Venues missing cafes_cafeaddress row: {len(set(businesses) - set(addresses))}")
+    if malformed_counts:
+        print(f"WARNING: skipped malformed COPY rows: {malformed_counts}")
 
 
 def main() -> None:

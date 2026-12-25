@@ -1,8 +1,10 @@
 """Dual-threshold Strict/Loose matcher against refactored `seed_venues.db` (UUID `venue_id`).
 
-Four-way output classification:
+Multi-way output classification:
 - `matched_approved`: STRICT match to an active/approved venue already in DB.
-- `matched_rejected`: STRICT match to a venue previously rejected in DB (618 rows in dump!).
+- `matched_pending`:  STRICT match to an active/pending venue already in DB.
+- `matched_inactive`: STRICT match to an inactive (`is_active = 0`) venue in DB.
+- `matched_rejected`: STRICT match to a venue previously rejected in DB.
 - `review_needed`:    LOOSE borderline match (needs quick human review).
 - `new_candidate`:    No match found — genuinely new Tehran cafe candidate for Level 2!
 """
@@ -15,7 +17,16 @@ from typing import List, Optional, Tuple
 
 from rapidfuzz import fuzz
 
-from src.normalizer import normalize_text, to_consonant_skeleton, to_phonetic
+from src.normalizer import (
+    is_cross_script,
+    normalize_text,
+    to_consonant_skeleton,
+    to_cross_script_phonetic,
+    to_phonetic,
+)
+
+# At 35.7°N, 0.030° lat ≈ 3,340 m and 0.030° lng ≈ 2,711 m — both strictly > 2,500 m cutoff.
+DEFAULT_BUCKET_DEG: float = 0.030
 
 
 @dataclass
@@ -35,7 +46,7 @@ class SeedVenue:
 @dataclass
 class MatchOutcome:
     matched_venue_id: Optional[str]
-    status: str           # matched_approved | matched_pending | matched_rejected | review_needed | new_candidate
+    status: str           # matched_approved | matched_pending | matched_inactive | matched_rejected | review_needed | new_candidate
     match_tier: str       # strict | loose | none
     name_score: float
     dist_m: Optional[float]
@@ -60,9 +71,16 @@ def haversine_m(lat1: Optional[float], lng1: Optional[float], lat2: Optional[flo
     return 2.0 * r * math.asin(math.sqrt(a))
 
 
-def compute_name_similarity(name_a: str, name_b: str, norm_a: Optional[str] = None, norm_b: Optional[str] = None,
-                            phon_a: Optional[str] = None, phon_b: Optional[str] = None,
-                            skel_a: Optional[str] = None, skel_b: Optional[str] = None) -> float:
+def compute_name_similarity(
+    name_a: str,
+    name_b: str,
+    norm_a: Optional[str] = None,
+    norm_b: Optional[str] = None,
+    phon_a: Optional[str] = None,
+    phon_b: Optional[str] = None,
+    skel_a: Optional[str] = None,
+    skel_b: Optional[str] = None,
+) -> float:
     na = norm_a if norm_a is not None else normalize_text(name_a)
     nb = norm_b if norm_b is not None else normalize_text(name_b)
     if not na or not nb:
@@ -75,15 +93,38 @@ def compute_name_similarity(name_a: str, name_b: str, norm_a: Optional[str] = No
     pb = phon_b if phon_b is not None else to_phonetic(name_b)
     phon = (fuzz.ratio(pa.replace(" ", ""), pb.replace(" ", "")) / 100.0) if (pa and pb) else 0.0
 
-    # Guarded consonant-skeleton similarity for Persian↔English transliteration
-    # (short vowels are omitted in Persian). Requires >=3 consonants and caps
-    # score so unrelated short names don't hit the 0.95 long-distance strict tier.
+    cross = is_cross_script(na, nb)
+
+    # Cross-script phonetic bridging (ONLY for Persian↔English so same-script pairs
+    # like `راد`/`رود` and `دار`/`دور` never collapse into each other!).
+    cross_phon_score = 0.0
+    cross_skel_score = 0.0
+    if cross and pa and pb:
+        xa = to_cross_script_phonetic(na, pa)
+        xb = to_cross_script_phonetic(nb, pb)
+        xa_j, xb_j = xa.replace(" ", ""), xb.replace(" ", "")
+        if xa_j and xb_j:
+            raw_xphon = fuzz.ratio(xa_j, xb_j) / 100.0
+            # Cap below 0.95 long-distance tier for short words (<=3 chars)
+            xcap = 0.94 if min(len(xa_j), len(xb_j)) >= 4 else 0.90
+            cross_phon_score = raw_xphon * xcap
+
+        # Vowel-less skeleton keeping `v` (bridged Persian `و` <-> English `oo`/`ou`/`u`/`o`)
+        xsa = to_consonant_skeleton(xa, is_phonetic=True, keep_v=True)
+        xsb = to_consonant_skeleton(xb, is_phonetic=True, keep_v=True)
+        if min(len(xsa), len(xsb)) >= 3:
+            raw_xs = fuzz.ratio(xsa, xsb) / 100.0
+            xscap = 0.92 if min(len(xsa), len(xsb)) >= 4 else 0.89
+            cross_skel_score = raw_xs * xscap
+
+    # Guarded standard consonant-skeleton similarity (strips all vowels including English `o`/`u`)
+    # Requires >=3 consonants and caps score so unrelated short names don't hit 0.95 long-distance tier.
     skel_score = 0.0
     sa = skel_a if skel_a is not None else to_consonant_skeleton(pa, is_phonetic=True)
     sb = skel_b if skel_b is not None else to_consonant_skeleton(pb, is_phonetic=True)
     if min(len(sa), len(sb)) >= 3:
         raw_skel = fuzz.ratio(sa, sb) / 100.0
-        # Handle Persian trailing و (v) acting as vowel u/oo (e.g. گردو grdv vs Gerdoo grd)
+        # Handle trailing Persian و (v) acting as vowel u/oo even when cross-script isn't triggered
         sa2 = sa[:-1] if sa.endswith("v") and len(sa) > 3 else sa
         sb2 = sb[:-1] if sb.endswith("v") and len(sb) > 3 else sb
         if sa2 != sa or sb2 != sb:
@@ -97,11 +138,11 @@ def compute_name_similarity(name_a: str, name_b: str, norm_a: Optional[str] = No
     if len(shorter.replace(" ", "")) >= 3:
         token_score = fuzz.token_set_ratio(na, nb) / 100.0 * 0.83
 
-    return max(direct, joined, phon, skel_score, token_score)
+    return max(direct, joined, phon, cross_phon_score, cross_skel_score, skel_score, token_score)
 
 
 def check_phone_match(phone_a: Optional[str], phone_b: Optional[str]) -> bool:
-    """Stricter 8-digit trailing match for Tehran landlines/mobiles."""
+    """Stricter 8-digit trailing match for Tehran landlines/mobiles (7-digit fallback)."""
     if not phone_a or not phone_b:
         return False
     min_len = 8 if (len(phone_a) >= 8 and len(phone_b) >= 8) else 7
@@ -164,11 +205,16 @@ def evaluate_pair(
     return None
 
 
-def build_seed_spatial_index(seeds: List[SeedVenue], bucket_deg: float = 0.025) -> dict:
-    """Simple stdlib grid index (~2.8 km buckets) for 20-50x faster candidate lookup."""
+def build_seed_spatial_index(seeds: List[SeedVenue], bucket_deg: float = DEFAULT_BUCKET_DEG) -> dict:
+    """Simple stdlib grid index (~3.3 km lat x ~2.7 km lng buckets at 35.7°N).
+
+    Seeds missing coordinates are stored under the `None` key so they remain reachable
+    when evaluating places (e.g. if phone_norm is ever supplied).
+    """
     index: dict = {}
     for s in seeds:
         if s.lat is None or s.lng is None:
+            index.setdefault(None, []).append(s)
             continue
         key = (int(math.floor(s.lat / bucket_deg)), int(math.floor(s.lng / bucket_deg)))
         index.setdefault(key, []).append(s)
@@ -182,7 +228,7 @@ def match_place_against_seeds(
     seeds: List[SeedVenue],
     phone_norm: Optional[str] = None,
     spatial_index: Optional[dict] = None,
-    bucket_deg: float = 0.025,
+    bucket_deg: float = DEFAULT_BUCKET_DEG,
 ) -> MatchOutcome:
     """Finds the best matching SeedVenue for a discovered Google Maps place."""
     norm_title = normalize_text(title)
@@ -200,6 +246,9 @@ def match_place_against_seeds(
         for dx in (-1, 0, 1):
             for dy in (-1, 0, 1):
                 candidates.extend(spatial_index.get((bx + dx, by + dy), ()))
+        # Only pull coordinate-less seeds if phone matching is requested (non-phone rules need distance)
+        if phone_norm:
+            candidates.extend(spatial_index.get(None, ()))
     else:
         candidates = seeds
 
@@ -233,6 +282,8 @@ def match_place_against_seeds(
     if tier == "strict":
         if best_seed.moderation_status == "rejected":
             status = "matched_rejected"
+        elif not best_seed.is_active:
+            status = "matched_inactive"
         elif best_seed.moderation_status == "pending":
             status = "matched_pending"
         else:

@@ -13,12 +13,52 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.ids import extract_coords_from_url, extract_place_identifiers
+from src.ids import extract_coords_from_url, extract_place_identifiers, has_pin_coords
 
 XSSI_PREFIX_RE = re.compile(r"^\)\]\}'\s*,?\s*\n?")
 FID_STRICT_RE = re.compile(r"^0x[0-9a-fA-F]+:0x[0-9a-fA-F]+$")
 KGMID_STRICT_RE = re.compile(r"^/g/[a-zA-Z0-9_\-]+$")
 PLACE_ID_STRICT_RE = re.compile(r"^ChIJ[a-zA-Z0-9_\-]{15,}$")
+
+_CLOSURE_TRANS = str.maketrans({
+    "ي": "ی", "ى": "ی", "ك": "ک", "ة": "ه", "أ": "ا", "إ": "ا", "آ": "ا",
+})
+_CLOSURE_STRIP_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\u0640\u064b-\u065f\u0670]")
+_SPACE_RE = re.compile(r"\s+")
+
+PERM_CLOSED_MARKERS = (
+    "permanently closed",
+    "بسته شده به صورت دائمی",
+    "به صورت دائمی بسته",
+    "دائما بسته",
+    "برای همیشه بسته",
+    "به طور دائم بسته",
+    "تعطیل دائم",
+)
+TEMP_CLOSED_MARKERS = (
+    "temporarily closed",
+    "بسته شده موقتا",
+    "موقتا بسته",
+    "به صورت موقت بسته",
+    "به طور موقت بسته",
+    "بسته موقت",
+)
+
+
+def _norm_marker_text(text: str) -> str:
+    s = text.lower().translate(_CLOSURE_TRANS)
+    s = _CLOSURE_STRIP_RE.sub(" ", s)
+    return _SPACE_RE.sub(" ", s).strip()
+
+
+def detect_closure_flags(text: Optional[str]) -> Tuple[int, int]:
+    """Detects (is_perm_closed, is_temp_closed) with Arabic/Persian/ZWNJ normalization."""
+    if not text:
+        return 0, 0
+    norm = _norm_marker_text(text)
+    is_perm = 1 if any(m in norm for m in PERM_CLOSED_MARKERS) else 0
+    is_temp = 1 if any(m in norm for m in TEMP_CLOSED_MARKERS) else 0
+    return is_perm, is_temp
 
 
 def safe_load_gmaps_json(raw_text: str, max_bytes: int = 10 * 1024 * 1024) -> Optional[Any]:
@@ -53,7 +93,8 @@ def _looks_like_coords_pair(obj: Any) -> Optional[Tuple[float, float]]:
 def extract_rpc_stats_and_places(payload: Any) -> List[Dict[str, Any]]:
     """Heuristically walks a decoded `tbm=map` payload to extract place records.
 
-    Avoids hardcoding root indices like `data[64]` so it survives minor schema shifts.
+    Avoids hardcoding root indices like `data[64]` so it survives minor schema shifts
+    at the envelope level, while reading known place-record slots safely.
     """
     found: Dict[str, Dict[str, Any]] = {}
 
@@ -79,7 +120,7 @@ def extract_rpc_stats_and_places(payload: Any) -> List[Dict[str, Any]]:
                             break
                     # Find category list (list of strings like ['Cafe', 'Coffee shop'])
                     categories = None
-                    if len(node) > 13 and isinstance(node[13], list) and all(isinstance(x, str) for x in node[13]):
+                    if len(node) > 13 and isinstance(node[13], list) and node[13] and all(isinstance(x, str) for x in node[13]):
                         categories = ", ".join(node[13])
                     # Find rating & review count heuristically if present in classic slot
                     rating = None
@@ -103,49 +144,41 @@ def extract_rpc_stats_and_places(payload: Any) -> List[Dict[str, Any]]:
                             ):
                                 address_snippet = cand
                                 break
-                    # Place ID / KGMID and closure markers in shallow elements
+                    # Place ID / KGMID and closure markers in shallow elements (including nested lists)
                     place_id = None
                     kgmid = None
                     is_perm_closed = 0
                     is_temp_closed = 0
 
-                    def _scan_flags(val: Any, d: int = 0) -> None:
-                        nonlocal is_perm_closed, is_temp_closed
-                        if d > 2:
+                    def _scan_meta(val: Any, d: int = 0) -> None:
+                        nonlocal place_id, kgmid, is_perm_closed, is_temp_closed
+                        if d > 3:
                             return
                         if isinstance(val, str):
-                            low = val.lower()
-                            if (
-                                "permanently closed" in low
-                                or "بسته شده به صورت دائمی" in val
-                                or "دائماً بسته" in val
-                            ):
-                                is_perm_closed = 1
-                            if (
-                                "temporarily closed" in low
-                                or "بسته شده موقتاً" in val
-                                or "موقتاً بسته" in val
-                            ):
-                                is_temp_closed = 1
+                            if not place_id and PLACE_ID_STRICT_RE.match(val):
+                                place_id = val
+                            elif not kgmid and KGMID_STRICT_RE.match(val):
+                                kgmid = val
+                            else:
+                                pc, tc = detect_closure_flags(val)
+                                if pc:
+                                    is_perm_closed = 1
+                                if tc:
+                                    is_temp_closed = 1
                         elif isinstance(val, list):
                             for item in val[:40]:
-                                _scan_flags(item, d + 1)
+                                _scan_meta(item, d + 1)
 
                     for elem in node:
-                        if isinstance(elem, str):
-                            if not place_id and PLACE_ID_STRICT_RE.match(elem):
-                                place_id = elem
-                            elif not kgmid and KGMID_STRICT_RE.match(elem):
-                                kgmid = elem
-                            else:
-                                _scan_flags(elem, 0)
-                        elif isinstance(elem, list):
-                            _scan_flags(elem, 1)
+                        if isinstance(elem, (str, list)):
+                            _scan_meta(elem, 0)
 
-                    if title:
-                        entry = found.setdefault(
-                            fid,
-                            {
+                    if title or fid:
+                        coord_source = "pin" if lat is not None and lng is not None else "none"
+                        if fid not in found:
+                            if not title:
+                                return
+                            found[fid] = {
                                 "fid": fid,
                                 "place_id": place_id,
                                 "kgmid": kgmid,
@@ -154,25 +187,36 @@ def extract_rpc_stats_and_places(payload: Any) -> List[Dict[str, Any]]:
                                 "address_snippet": address_snippet,
                                 "lat": lat,
                                 "lng": lng,
+                                "coord_source": coord_source,
                                 "rating": rating,
                                 "reviews_count": reviews_count,
                                 "is_perm_closed": is_perm_closed,
                                 "is_temp_closed": is_temp_closed,
                                 "source": "rpc",
-                            },
-                        )
-                        if not entry.get("place_id") and place_id:
-                            entry["place_id"] = place_id
-                        if not entry.get("kgmid") and kgmid:
-                            entry["kgmid"] = kgmid
-                        if not entry.get("address_snippet") and address_snippet:
-                            entry["address_snippet"] = address_snippet
-                        if entry.get("lat") is None and lat is not None:
-                            entry["lat"], entry["lng"] = lat, lng
-                        if is_perm_closed:
-                            entry["is_perm_closed"] = 1
-                        if is_temp_closed:
-                            entry["is_temp_closed"] = 1
+                            }
+                        else:
+                            entry = found[fid]
+                            if not entry.get("title") and title:
+                                entry["title"] = title
+                            if not entry.get("place_id") and place_id:
+                                entry["place_id"] = place_id
+                            if not entry.get("kgmid") and kgmid:
+                                entry["kgmid"] = kgmid
+                            if not entry.get("category") and categories:
+                                entry["category"] = categories
+                            if not entry.get("address_snippet") and address_snippet:
+                                entry["address_snippet"] = address_snippet
+                            if entry.get("lat") is None and lat is not None:
+                                entry["lat"], entry["lng"] = lat, lng
+                                entry["coord_source"] = "pin"
+                            if entry.get("rating") is None and rating is not None:
+                                entry["rating"] = rating
+                            if entry.get("reviews_count") is None and reviews_count is not None:
+                                entry["reviews_count"] = reviews_count
+                            if is_perm_closed:
+                                entry["is_perm_closed"] = 1
+                            if is_temp_closed:
+                                entry["is_temp_closed"] = 1
                     return  # Don't recurse deep inside an already-matched place record
 
             for child in node:
@@ -194,10 +238,17 @@ def parse_dom_feed_cards(raw_cards: List[Dict[str, Any]]) -> List[Dict[str, Any]
         href = card.get("href") or ""
         ids = extract_place_identifiers(href)
         lat, lng = extract_coords_from_url(href)
-        is_pin_coord = "!3d" in href and "!4d" in href
+        is_pin_coord = has_pin_coords(href)
         title = (card.get("title") or "").strip() or None
         if not ids["fid"] and not ids["place_id"] and not title:
             continue
+        is_perm = 1 if card.get("is_perm_closed") else 0
+        is_temp = 1 if card.get("is_temp_closed") else 0
+        raw_text = card.get("raw_text") or ""
+        if raw_text and not (is_perm and is_temp):
+            pc, tc = detect_closure_flags(raw_text)
+            is_perm = max(is_perm, pc)
+            is_temp = max(is_temp, tc)
         results.append(
             {
                 "fid": ids["fid"],
@@ -210,8 +261,8 @@ def parse_dom_feed_cards(raw_cards: List[Dict[str, Any]]) -> List[Dict[str, Any]
                 "reviews_count": card.get("reviews_count"),
                 "address_snippet": card.get("address"),
                 "is_sponsored": 1 if card.get("is_sponsored") else 0,
-                "is_perm_closed": 1 if card.get("is_perm_closed") else 0,
-                "is_temp_closed": 1 if card.get("is_temp_closed") else 0,
+                "is_perm_closed": is_perm,
+                "is_temp_closed": is_temp,
                 "lat": lat,
                 "lng": lng,
                 "coord_source": "pin" if is_pin_coord else ("viewport" if lat is not None else "none"),

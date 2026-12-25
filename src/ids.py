@@ -83,17 +83,25 @@ def extract_place_identifiers(url: Optional[str]) -> Dict[str, Optional[str]]:
     return result
 
 
+def has_pin_coords(url: Optional[str]) -> bool:
+    """Returns True if the URL contains explicit pin coordinates (!3d...!4d...), even percent-encoded."""
+    if not url:
+        return False
+    return RE_PIN_COORDS.search(unquote(url)) is not None
+
+
 def extract_coords_from_url(url: Optional[str]) -> Tuple[Optional[float], Optional[float]]:
     """Extracts pin coordinates (!3d!4d) first, falling back to viewport (/@lat,lng)."""
     if not url:
         return None, None
-    m_pin = RE_PIN_COORDS.search(url)
+    decoded = unquote(url)
+    m_pin = RE_PIN_COORDS.search(decoded)
     if m_pin:
         try:
             return float(m_pin.group(1)), float(m_pin.group(2))
         except ValueError:
             pass
-    m_vp = RE_VIEWPORT_COORDS.search(url)
+    m_vp = RE_VIEWPORT_COORDS.search(decoded)
     if m_vp:
         try:
             return float(m_vp.group(1)), float(m_vp.group(2))

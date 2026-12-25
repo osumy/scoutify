@@ -1,8 +1,13 @@
 """Cleaned Persian/Arabic/English text & phone normalizer for Scoutify.
 
-Fixes issues noted in matchify's audit:
+Fixes issues noted in matchify's audit and live Tehran validation:
 - Removed noisy dataset-specific translations (`dobiro`, `andorra`, `leymer`, etc.).
-- Added common Google Maps venue stop-words (`بیکری`, `نانوایی`, `شیرینی`, `بستنی`, `جلاتو`, `آبمیوه`, `bakery`, `roastery`, `bistro`).
+- Keeps distinctive venue nouns (e.g. `کتاب`, `باغ`, `گالری`, `تهران`, `بیکری`,
+  `شیرینی`, `بستنی`, `جلاتو`, `آبمیوه`) instead of stripping them as stop words,
+  preventing unrelated venues like `کافه باغ` and `کافه کتاب` from collapsing to
+  a shared generic token (`کافه`).
+- Adds cross-script phonetic helpers handling medial/trailing Persian `و` vs
+  English `oo`/`ou`/`o`/`u` and silent trailing `ه` vs `-e`/`-eh`.
 """
 
 from __future__ import annotations
@@ -20,22 +25,28 @@ ARABIC_TO_PERSIAN = str.maketrans({
 })
 
 REMOVE_CHARS_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\u0640\u064b-\u065f\u0670]")
+POSSESSIVE_RE = re.compile(r"['’]s\b")
 PUNCT_RE = re.compile(r"[^\w\s\u0600-\u06ff]+")
 MULTISPACE_RE = re.compile(r"\s+")
+PERSIAN_CHAR_RE = re.compile(r"[\u0600-\u06ff]")
+LATIN_CHAR_RE = re.compile(r"[a-zA-Z]")
 
+# Only pure generic venue qualifiers belong here. Distinctive nouns like
+# کتاب (book), باغ (garden), گالری (gallery), تهران (Tehran), بیکری (bakery),
+# بستنی (ice cream), etc. MUST stay so they differentiate venues properly.
 STOP_WORDS = {
-    # Persian venue generics
+    # Persian pure generics
     "کافه", "کافی", "شاپ", "کافیشاپ", "رستوران", "کافهرستوران",
-    "قنادی", "شیرینی", "نانوایی", "بیکری", "بستنی", "جلاتو", "ابمیوه", "آبمیوه",
-    "شعبه", "مجموعه", "سرای", "باغ", "عمارت", "کتاب", "گالری", "فروشگاه", "تهران",
-    # English venue generics
+    "شعبه", "مجموعه",
+    # English pure generics
     "cafe", "coffee", "shop", "coffeeshop", "restaurant", "bistro", "lounge",
-    "bakery", "patisserie", "pastry", "roastery", "roasters", "gelato", "ice",
-    "cream", "juice", "bar", "house", "branch", "tehran", "the", "and",
+    "bar", "branch", "the", "and",
 }
 
 DUP_CHARS_RE = re.compile(r"(.)\1+")
 VOWELS_SPACE_RE = re.compile(r"[aeiou ]+")
+CROSS_VOWELS_SPACE_RE = re.compile(r"[aei ]+")
+EN_O_U_RE = re.compile(r"oo|ou|uu|ow|[ou]")
 
 # Order matters: match multi-character English digraphs before single letters.
 # Maps both Persian and English onto a shared single-character phonetic alphabet
@@ -66,11 +77,27 @@ PHONETIC_MAP: Dict[str, str] = {
 }
 
 
+def has_persian(text: Optional[str]) -> bool:
+    return bool(text and PERSIAN_CHAR_RE.search(text))
+
+
+def has_latin(text: Optional[str]) -> bool:
+    return bool(text and LATIN_CHAR_RE.search(text))
+
+
+def is_cross_script(text_a: Optional[str], text_b: Optional[str]) -> bool:
+    """True when one name contains Persian script and the other is primarily Latin."""
+    a_fa, a_en = has_persian(text_a), has_latin(text_a)
+    b_fa, b_en = has_persian(text_b), has_latin(text_b)
+    return (a_fa and not b_fa and b_en) or (b_fa and not a_fa and a_en)
+
+
 def normalize_text(text: Optional[str], remove_stop_words: bool = True) -> str:
     if not text:
         return ""
     s = text.lower().translate(ARABIC_TO_PERSIAN)
     s = REMOVE_CHARS_RE.sub(" ", s)
+    s = POSSESSIVE_RE.sub("", s)
     s = PUNCT_RE.sub(" ", s)
     s = MULTISPACE_RE.sub(" ", s).strip()
     if not remove_stop_words:
@@ -96,14 +123,56 @@ def to_phonetic(text: Optional[str]) -> str:
     return DUP_CHARS_RE.sub(r"\1", res)
 
 
-def to_consonant_skeleton(text_or_phon: Optional[str], *, is_phonetic: bool = False) -> str:
-    """Strips vowels and spaces from a canonical phonetic string for Persian↔English matching."""
+def to_cross_script_phonetic(norm_text: str, phon: str) -> str:
+    """Maps a phonetic string onto a Persian↔English bridged form.
+
+    - Bridges English `oo`/`ou`/`u`/`o`/`ow` to `v` so medial & trailing Persian
+      `و` matches (`چوب`/`Choob`, `نون`/`Noon`, `لوتوس`/`Lotus`, `گردو`/`Gerdoo`).
+    - Drops silent trailing Persian `ه` (`h`) and English trailing `-e`/`-eh`
+      (`لاله`/`Lale`/`Laleh`, `خانه`/`Khane`/`Khaneh`, `پسته`/`Peste`).
+    """
+    if not phon:
+        return ""
+    is_fa = has_persian(norm_text)
+    s = phon
+    if is_fa:
+        tokens = []
+        for tok in s.split():
+            if len(tok) >= 3 and tok.endswith("h"):
+                tok = tok[:-1]
+            tokens.append(tok)
+        s = " ".join(tokens)
+    else:
+        s = EN_O_U_RE.sub("v", s)
+        tokens = []
+        for tok in s.split():
+            if len(tok) >= 4 and tok.endswith("eh"):
+                tok = tok[:-2]
+            elif len(tok) >= 3 and tok.endswith("e"):
+                tok = tok[:-1]
+            tokens.append(tok)
+        s = " ".join(tokens)
+    return DUP_CHARS_RE.sub(r"\1", s)
+
+
+def to_consonant_skeleton(
+    text_or_phon: Optional[str],
+    *,
+    is_phonetic: bool = False,
+    keep_v: bool = False,
+) -> str:
+    """Strips vowels and spaces from a canonical phonetic string for Persian↔English matching.
+
+    When `keep_v=True`, retains `v` (used with `to_cross_script_phonetic` so Persian `و`
+    aligns with English `oo`/`ou`/`u`/`o` without collapsing distinct vowels).
+    """
     if not text_or_phon:
         return ""
     phon = text_or_phon if is_phonetic else to_phonetic(text_or_phon)
     if not phon:
         return ""
-    return DUP_CHARS_RE.sub(r"\1", VOWELS_SPACE_RE.sub("", phon))
+    pat = CROSS_VOWELS_SPACE_RE if keep_v else VOWELS_SPACE_RE
+    return DUP_CHARS_RE.sub(r"\1", pat.sub("", phon))
 
 
 def normalize_phone(raw: Optional[str]) -> Optional[str]:

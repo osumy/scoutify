@@ -15,6 +15,7 @@ from config import (
     KEYWORDS_WAVE_1,
     KEYWORDS_WAVE_2,
     KEYWORDS_WAVE_3,
+    LOGS_DIR,
     MAX_CELL_ATTEMPTS,
     MAX_ZOOM,
     OVERLAP_RATIO,
@@ -27,6 +28,17 @@ from config import (
 from src.browser import ScoutBrowser
 from src.db import ScoutifyDB
 from src.grid import generate_initial_grid, split_cell_quadtree
+
+
+def setup_logging() -> None:
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    logger.add(
+        LOGS_DIR / "scoutify_{time:YYYY-MM-DD}.log",
+        rotation="10 MB",
+        retention="14 days",
+        encoding="utf-8",
+        enqueue=True,
+    )
 
 
 def init_waves(db: ScoutifyDB, waves: list[int], use_polygon: bool = True) -> None:
@@ -54,14 +66,25 @@ def init_waves(db: ScoutifyDB, waves: list[int], use_polygon: bool = True) -> No
 
 
 async def run_scout(args: argparse.Namespace) -> None:
+    setup_logging()
     db = ScoutifyDB(args.db)
     pacing = PacingConfig(
         cell_delay_min=args.delay_min,
         cell_delay_max=args.delay_max,
+        max_scrolls_per_cell=args.max_scrolls,
     )
 
     if args.init_grid:
         init_waves(db, args.waves, use_polygon=not args.no_polygon)
+
+    for mode, flag in (
+        ("failed", args.retry_failed),
+        ("incomplete", args.retry_incomplete),
+        ("limited", args.retry_limited),
+    ):
+        if flag:
+            reset_cnt = db.reset_cells_for_retry(mode)
+            logger.info(f"Reset {reset_cnt} '{mode}' cells back to pending.")
 
     if args.stats or args.dry_run:
         print(json.dumps(db.get_stats(), ensure_ascii=False, indent=2))
@@ -73,13 +96,14 @@ async def run_scout(args: argparse.Namespace) -> None:
         db.close()
         return
 
-    logger.info(f"Starting scan (limit={args.limit}) with engine='{args.engine}' ...")
+    logger.info(f"Starting scan (limit={args.limit}, max_scrolls={pacing.max_scrolls_per_cell}) with engine='{args.engine}' ...")
     browser = ScoutBrowser(engine=args.engine, pacing=pacing, headless=not args.headful)
     await browser.start()
 
     processed = 0
     consecutive_empty = 0
     consecutive_parse_errors = 0
+    consecutive_limited_view = 0
 
     try:
         while processed < args.limit:
@@ -95,7 +119,7 @@ async def run_scout(args: argparse.Namespace) -> None:
                 f"(kw='{cell['keyword']}', hl={cell['hl']}, z={cell['zoom']}, d={cell['depth']}, attempt={int(cell['attempts']) + 1})"
             )
 
-            res = await browser.scan_cell(cell, max_scrolls=args.max_scrolls)
+            res = await browser.scan_cell(cell, max_scrolls=pacing.max_scrolls_per_cell)
 
             if res.status == "blocked":
                 logger.error(f"CIRCUIT BREAKER TRIPPED on {cid}: {res.error} — stopping cleanly.")
@@ -112,8 +136,47 @@ async def run_scout(args: argparse.Namespace) -> None:
                 logger.warning(f"Error on {cid}: {res.error}")
                 new_status = "failed" if (int(cell["attempts"]) + 1) >= MAX_CELL_ATTEMPTS else "retry_later"
                 db.update_cell_status(cid, new_status, error=res.error)
+                consecutive_limited_view = 0
             else:
                 new_cnt = db.upsert_places(res.places, cid, cell["keyword"], cell["hl"])
+
+                if res.error == "dom_unavailable":
+                    logger.warning(
+                        f"   -> DOM feed unavailable on {cid}; saved {len(res.places)} RPC places "
+                        "(ad badges could not be verified from DOM)."
+                    )
+
+                # If Google silently switched to Limited View, keep discovered places but DO NOT
+                # mark the cell as `done` — requeue as retry_later and trip breaker if persistent.
+                if res.limited_view:
+                    consecutive_limited_view += 1
+                    db.update_cell_status(
+                        cid,
+                        "retry_later",
+                        raw_count=res.raw_count,
+                        organic_count=res.organic_count,
+                        in_bounds_count=res.in_bounds_count,
+                        unique_new_count=new_cnt,
+                        limited_view=True,
+                        reached_end=res.reached_end,
+                        error="limited_view",
+                        increment_attempts=False,
+                    )
+                    logger.warning(
+                        f"   -> LIMITED VIEW on {cid} (saved {new_cnt} new, requeued as retry_later; "
+                        f"streak={consecutive_limited_view}/{pacing.limited_view_trip_limit})"
+                    )
+                    if consecutive_limited_view >= pacing.limited_view_trip_limit:
+                        logger.error(
+                            f"CIRCUIT BREAKER TRIPPED: {consecutive_limited_view} consecutive limited_view cells — stopping cleanly."
+                        )
+                        break
+                    processed += 1
+                    if processed < args.limit:
+                        await asyncio.sleep(random.uniform(pacing.cell_delay_min, pacing.cell_delay_max))
+                    continue
+
+                consecutive_limited_view = 0
 
                 # Adaptive Quadtree split ONLY on ORGANIC in-bounds saturation!
                 # Sparse cells often suffer Google viewport bleed (e.g., 2 in-bounds / 120 total organic)
@@ -134,8 +197,9 @@ async def run_scout(args: argparse.Namespace) -> None:
                         in_bounds_count=res.in_bounds_count,
                         unique_new_count=new_cnt,
                         hit_cap=True,
-                        limited_view=res.limited_view,
+                        limited_view=False,
                         reached_end=res.reached_end,
+                        error=res.error,
                     )
                     logger.info(
                         f"   -> SPLIT ({res.in_bounds_count} in-bounds / {res.organic_count} organic / {new_cnt} new) "
@@ -155,8 +219,9 @@ async def run_scout(args: argparse.Namespace) -> None:
                         in_bounds_count=res.in_bounds_count,
                         unique_new_count=new_cnt,
                         hit_cap=hit_cap,
-                        limited_view=res.limited_view,
+                        limited_view=False,
                         reached_end=res.reached_end,
+                        error=res.error,
                     )
                     logger.info(
                         f"   -> {final_status.upper()} ({res.status}) raw={res.raw_count} organic={res.organic_count} "
@@ -195,17 +260,21 @@ async def run_scout(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    default_pacing = PacingConfig()
     parser = argparse.ArgumentParser(description="Scoutify Level-1 Tehran Google Maps discovery runner")
     parser.add_argument("--db", type=Path, default=SCOUTIFY_DB_PATH)
     parser.add_argument("--init-grid", action="store_true", help="Populate initial Tehran quadtree grid cells")
     parser.add_argument("--waves", nargs="+", type=int, default=[1], help="Which keyword waves to initialize (1, 2, 3)")
     parser.add_argument("--wave", type=int, default=None, help="Scan only this wave")
     parser.add_argument("--no-polygon", action="store_true", help="Use full rectangle instead of Tehran polygon mask")
+    parser.add_argument("--retry-failed", action="store_true", help="Reset failed cells back to pending before scanning")
+    parser.add_argument("--retry-incomplete", action="store_true", help="Reset done/capped cells with reached_end=0 back to pending")
+    parser.add_argument("--retry-limited", action="store_true", help="Reset limited_view cells back to pending")
     parser.add_argument("--engine", default="patchright", choices=["patchright", "camoufox"])
     parser.add_argument("--limit", type=int, default=10, help="Max cells to scan in this run")
-    parser.add_argument("--max-scrolls", type=int, default=24)
-    parser.add_argument("--delay-min", type=float, default=5.0)
-    parser.add_argument("--delay-max", type=float, default=9.0)
+    parser.add_argument("--max-scrolls", type=int, default=default_pacing.max_scrolls_per_cell)
+    parser.add_argument("--delay-min", type=float, default=default_pacing.cell_delay_min)
+    parser.add_argument("--delay-max", type=float, default=default_pacing.cell_delay_max)
     parser.add_argument("--headful", action="store_true")
     parser.add_argument("--stats", action="store_true")
     parser.add_argument("--dry-run", action="store_true")

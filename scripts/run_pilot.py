@@ -28,6 +28,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from config import CONSENT_COOKIES, PacingConfig
+from src.browser import DOM_CARD_EXTRACT_JS, END_OF_LIST_MARKERS
 from src.ids import fid_to_cid_and_place_id
 from src.parser import extract_rpc_stats_and_places, parse_dom_feed_cards, safe_load_gmaps_json
 
@@ -36,13 +37,6 @@ PILOT_CENTERS = {
     "enghelab": (35.7010, 51.3915, 16),  # Enghelab / Valiasr corridor
     "vanak": (35.7575, 51.4100, 16),     # Vanak / Jordan / Valiasr north
 }
-
-END_OF_LIST_MARKERS = (
-    "you've reached the end of the list",
-    "به انتهای لیست رسیدید",
-    "به پایان فهرست رسیدید",
-    "پایان فهرست",
-)
 
 
 @dataclass
@@ -69,18 +63,21 @@ class ProbeResult:
     fids: List[str]
 
 
-async def scroll_feed_safely(page: Any, pacing: PacingConfig) -> tuple[int, bool]:
-    """Scrolls `div[role="feed"]` until end marker or 3 static height checks."""
+async def scroll_feed_safely(page: Any, pacing: PacingConfig) -> tuple[int, bool, List[Dict[str, Any]]]:
+    """Scrolls `div[role="feed"]` until end marker or 3 static height checks, capturing DOM incrementally."""
     scrolls = 0
     static_hits = 0
     last_height = -1
     reached_end = False
+    captured_dom: List[Dict[str, Any]] = []
 
     try:
         feed = page.locator('div[role="feed"]').first
         await feed.wait_for(state="visible", timeout=12_000)
     except Exception:
-        return 0, False
+        return 0, False, captured_dom
+
+    captured_dom.extend(await extract_dom_cards(page))
 
     for _ in range(pacing.max_scrolls_per_cell):
         info = await page.evaluate(
@@ -90,7 +87,7 @@ async def scroll_feed_safely(page: Any, pacing: PacingConfig) -> tuple[int, bool
                 feed.scrollTop = feed.scrollHeight;
                 return {
                     scrollHeight: feed.scrollHeight,
-                    textTail: (feed.innerText || '').slice(-400).toLowerCase()
+                    textTail: (feed.innerText || '').slice(-450).toLowerCase()
                 };
             }"""
         )
@@ -102,7 +99,10 @@ async def scroll_feed_safely(page: Any, pacing: PacingConfig) -> tuple[int, bool
             reached_end = True
             break
 
-        h = info.get("scrollHeight", 0)
+        await asyncio.sleep(random.uniform(pacing.scroll_delay_min, pacing.scroll_delay_max))
+        captured_dom.extend(await extract_dom_cards(page))
+
+        h = await page.evaluate("() => document.querySelector('div[role=\"feed\"]')?.scrollHeight || 0")
         if h == last_height:
             static_hits += 1
             if static_hits >= pacing.static_height_stop_count:
@@ -111,50 +111,12 @@ async def scroll_feed_safely(page: Any, pacing: PacingConfig) -> tuple[int, bool
             static_hits = 0
             last_height = h
 
-        await asyncio.sleep(random.uniform(pacing.scroll_delay_min, pacing.scroll_delay_max))
-
-    return scrolls, reached_end
+    captured_dom.extend(await extract_dom_cards(page))
+    return scrolls, reached_end, captured_dom
 
 
 async def extract_dom_cards(page: Any) -> List[Dict[str, Any]]:
-    return await page.evaluate(
-        """() => {
-            const out = [];
-            const links = document.querySelectorAll("div[role='feed'] a[href*='/maps/place/']");
-            for (const a of links) {
-                const card = a.closest("div[role='article']") || a.parentElement?.parentElement || a;
-                const txt = (card?.innerText || "").trim();
-                const lower = txt.toLowerCase();
-                const aria = a.getAttribute("aria-label") || "";
-                const href = a.getAttribute("href") || "";
-                const isSponsored = lower.includes("sponsored") || txt.includes("تبلیغ") || txt.includes("حمایت");
-                const isPermClosed = lower.includes("permanently closed") || txt.includes("بسته شده به صورت دائمی") || txt.includes("دائماً بسته");
-                const isTempClosed = lower.includes("temporarily closed") || txt.includes("بسته شده موقتاً") || txt.includes("موقتاً بسته");
-                // Pull short category/address snippet from card lines
-                const lines = txt.split("\\n").map(s => s.trim()).filter(Boolean);
-                let category = null;
-                let address = null;
-                for (const ln of lines) {
-                    if (ln.includes("·")) {
-                        const parts = ln.split("·").map(s => s.trim()).filter(Boolean);
-                        if (!category && parts.length >= 1) category = parts[0];
-                        if (!address && parts.length >= 2) address = parts[parts.length - 1];
-                        break;
-                    }
-                }
-                out.push({
-                    title: aria || lines[0] || "",
-                    href,
-                    category,
-                    address,
-                    is_sponsored: isSponsored,
-                    is_perm_closed: isPermClosed,
-                    is_temp_closed: isTempClosed,
-                });
-            }
-            return out;
-        }"""
-    )
+    return await page.evaluate(DOM_CARD_EXTRACT_JS)
 
 
 async def run_probe_on_page(
@@ -231,8 +193,7 @@ async def run_probe_on_page(
             status = "single_place"
             notes = "redirected_to_single_place"
         else:
-            scrolls, reached_end = await scroll_feed_safely(page, pacing)
-            dom_raw = await extract_dom_cards(page)
+            scrolls, reached_end, dom_raw = await scroll_feed_safely(page, pacing)
             dom_cards = parse_dom_feed_cards(dom_raw)
 
         if pending_tasks:

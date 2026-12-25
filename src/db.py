@@ -4,8 +4,8 @@ Tables:
 - `cells`: Adaptive Quadtree cells with full resume state (`pending`, `done`, `split`, `retry_later`, `failed`).
 - `raw_places`: Discovered Google Maps venues keyed by `fid` (or synthetic key if missing),
   preserving `is_sponsored`, closure flags, `source_cell_id`, and `source_keyword`.
-- `match_results`: Reconciliation against `seed_venues.db` (`matched_approved`, `matched_rejected`,
-  `review_needed`, `new_candidate`).
+- `match_results`: Reconciliation against `seed_venues.db` (`matched_approved`, `matched_pending`,
+  `matched_inactive`, `matched_rejected`, `review_needed`, `new_candidate`).
 """
 
 from __future__ import annotations
@@ -54,6 +54,7 @@ class ScoutifyDB:
                 center_lat REAL NOT NULL,
                 center_lng REAL NOT NULL,
                 zoom INTEGER NOT NULL,
+                use_polygon INTEGER NOT NULL DEFAULT 1,
                 status TEXT NOT NULL DEFAULT 'pending',
                 raw_count INTEGER DEFAULT 0,
                 organic_count INTEGER DEFAULT 0,
@@ -77,6 +78,7 @@ class ScoutifyDB:
                 category TEXT,
                 lat REAL,
                 lng REAL,
+                coord_source TEXT,
                 rating REAL,
                 reviews_count INTEGER,
                 address_snippet TEXT,
@@ -116,7 +118,15 @@ class ScoutifyDB:
             CREATE INDEX IF NOT EXISTS idx_match_venue ON match_results(matched_venue_id);
             """
         )
+        # Backward-compatible migrations for pre-existing SQLite databases
+        self._ensure_column("cells", "use_polygon", "INTEGER NOT NULL DEFAULT 1")
+        self._ensure_column("raw_places", "coord_source", "TEXT")
         self.con.commit()
+
+    def _ensure_column(self, table: str, column: str, definition: str) -> None:
+        existing = {r["name"] for r in self.con.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in existing:
+            self.con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     def seed_cells(self, cells: Iterable[Dict[str, Any]]) -> int:
         now = utc_now_iso()
@@ -128,8 +138,8 @@ class ScoutifyDB:
                 INSERT OR IGNORE INTO cells (
                     cell_id, parent_id, depth, wave, keyword, hl,
                     lat_min, lat_max, lng_min, lng_max,
-                    center_lat, center_lng, zoom, status, updated_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?)
+                    center_lat, center_lng, zoom, use_polygon, status, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?)
                 """,
                 (
                     c["cell_id"],
@@ -145,6 +155,7 @@ class ScoutifyDB:
                     c["center_lat"],
                     c["center_lng"],
                     c["zoom"],
+                    1 if c.get("use_polygon", 1) else 0,
                     now,
                 ),
             )
@@ -172,13 +183,43 @@ class ScoutifyDB:
             SELECT * FROM cells
             WHERE status IN ({placeholders}) AND attempts < ? {wave_clause}
             ORDER BY
+                wave ASC,
                 CASE WHEN status = 'pending' THEN 0 ELSE 1 END ASC,
-                wave ASC, depth ASC, cell_id ASC
+                depth ASC, cell_id ASC
             LIMIT ?
             """,
             params,
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def reset_cells_for_retry(self, mode: str) -> int:
+        """Resets selected cell subsets back to `pending` for targeted recovery."""
+        now = utc_now_iso()
+        if mode == "failed":
+            cur = self.con.execute(
+                "UPDATE cells SET status='pending', attempts=0, updated_at=? WHERE status='failed'",
+                (now,),
+            )
+        elif mode == "incomplete":
+            cur = self.con.execute(
+                """
+                UPDATE cells SET status='pending', attempts=0, updated_at=?
+                WHERE status IN ('done', 'capped_max_zoom') AND reached_end = 0
+                """,
+                (now,),
+            )
+        elif mode == "limited":
+            cur = self.con.execute(
+                """
+                UPDATE cells SET status='pending', attempts=0, limited_view=0, updated_at=?
+                WHERE limited_view = 1 AND status != 'split'
+                """,
+                (now,),
+            )
+        else:
+            raise ValueError(f"Unsupported reset mode: {mode}")
+        self.con.commit()
+        return cur.rowcount
 
     def update_cell_status(
         self,
@@ -267,8 +308,10 @@ class ScoutifyDB:
             if not gmaps_url and cid:
                 gmaps_url = f"https://www.google.com/maps?cid={cid}"
 
+            in_coord_source = p.get("coord_source") or ("pin" if p.get("lat") is not None and p.get("lng") is not None else "none")
             existing = cur.execute(
-                "SELECT seen_organic, is_sponsored_only FROM raw_places WHERE place_key = ?", (place_key,)
+                "SELECT seen_organic, is_sponsored_only, lat, lng, coord_source FROM raw_places WHERE place_key = ?",
+                (place_key,),
             ).fetchone()
 
             if existing is None:
@@ -276,11 +319,11 @@ class ScoutifyDB:
                     """
                     INSERT INTO raw_places (
                         place_key, fid, place_id, cid, kgmid, title, category,
-                        lat, lng, rating, reviews_count, address_snippet,
+                        lat, lng, coord_source, rating, reviews_count, address_snippet,
                         is_perm_closed, is_temp_closed, is_sponsored_only, seen_organic,
                         google_maps_url, source_cell_id, source_keyword, source_hl,
                         first_seen_at, last_seen_at
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         place_key,
@@ -292,6 +335,7 @@ class ScoutifyDB:
                         p.get("category"),
                         p.get("lat"),
                         p.get("lng"),
+                        in_coord_source,
                         p.get("rating"),
                         p.get("reviews_count"),
                         p.get("address_snippet"),
@@ -311,6 +355,12 @@ class ScoutifyDB:
             else:
                 merged_organic = 1 if (existing["seen_organic"] or seen_organic) else 0
                 upgrading_from_sponsored = existing["is_sponsored_only"] == 1 and seen_organic == 1
+                upgrade_coords = (
+                    (existing["lat"] is None or existing["lng"] is None or existing["coord_source"] == "viewport")
+                    and p.get("lat") is not None
+                    and p.get("lng") is not None
+                    and in_coord_source != "viewport"
+                )
                 cur.execute(
                     """
                     UPDATE raw_places SET
@@ -319,8 +369,9 @@ class ScoutifyDB:
                         kgmid = COALESCE(raw_places.kgmid, ?),
                         title = CASE WHEN ? THEN COALESCE(?, raw_places.title) ELSE COALESCE(raw_places.title, ?) END,
                         category = COALESCE(raw_places.category, ?),
-                        lat = COALESCE(raw_places.lat, ?),
-                        lng = COALESCE(raw_places.lng, ?),
+                        lat = CASE WHEN ? THEN ? ELSE COALESCE(raw_places.lat, ?) END,
+                        lng = CASE WHEN ? THEN ? ELSE COALESCE(raw_places.lng, ?) END,
+                        coord_source = CASE WHEN ? THEN ? ELSE COALESCE(raw_places.coord_source, ?) END,
                         rating = COALESCE(?, raw_places.rating),
                         reviews_count = COALESCE(?, raw_places.reviews_count),
                         address_snippet = COALESCE(raw_places.address_snippet, ?),
@@ -343,8 +394,15 @@ class ScoutifyDB:
                         p.get("title"),
                         p.get("title"),
                         p.get("category"),
+                        1 if upgrade_coords else 0,
                         p.get("lat"),
+                        p.get("lat"),
+                        1 if upgrade_coords else 0,
                         p.get("lng"),
+                        p.get("lng"),
+                        1 if upgrade_coords else 0,
+                        in_coord_source,
+                        in_coord_source,
                         p.get("rating"),
                         p.get("reviews_count"),
                         p.get("address_snippet"),
@@ -385,10 +443,14 @@ class ScoutifyDB:
         capped_cells = self.con.execute(
             "SELECT COUNT(*) FROM cells WHERE status = 'capped_max_zoom' OR (status = 'done' AND hit_cap = 1)"
         ).fetchone()[0]
+        limited_cells = self.con.execute(
+            "SELECT COUNT(*) FROM cells WHERE limited_view = 1"
+        ).fetchone()[0]
         return {
             "cells": cell_stats,
             "incomplete_scroll_cells": incomplete_scroll,
             "capped_max_zoom_cells": capped_cells,
+            "limited_view_cells": limited_cells,
             "raw_places_total": total_places,
             "raw_places_organic": organic_places,
             "raw_places_sponsored_only": sponsored_only,

@@ -72,10 +72,12 @@ def run_match(args: argparse.Namespace) -> None:
     counts = {
         "matched_approved": 0,
         "matched_pending": 0,
+        "matched_inactive": 0,
         "matched_rejected": 0,
         "review_needed": 0,
         "new_candidate": 0,
     }
+    perm_closed_excluded = 0
     new_rows = []
 
     for p in places:
@@ -120,8 +122,11 @@ def run_match(args: argparse.Namespace) -> None:
                 now,
             ),
         )
-        if out.status == "new_candidate" and not p["is_perm_closed"]:
-            new_rows.append(dict(p))
+        if out.status == "new_candidate":
+            if p["is_perm_closed"]:
+                perm_closed_excluded += 1
+            else:
+                new_rows.append(dict(p))
 
     db.con.commit()
     db.close()
@@ -139,7 +144,18 @@ def run_match(args: argparse.Namespace) -> None:
             writer.writerows(new_rows)
         print(f"Exported {len(new_rows)} new open candidates to {args.export_csv}")
 
-    print(json.dumps({"total_evaluated": len(places), "counts": counts}, ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            {
+                "total_evaluated": len(places),
+                "counts": counts,
+                "new_candidate_exported": len(new_rows),
+                "new_candidate_perm_closed_excluded": perm_closed_excluded,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
 
 
 def main() -> None:

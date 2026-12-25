@@ -118,6 +118,7 @@ def generate_initial_grid(
                         "center_lat": round((lat + c_lat_max) / 2.0, 6),
                         "center_lng": round((lng + c_lng_max) / 2.0, 6),
                         "zoom": zoom,
+                        "use_polygon": 1 if use_tehran_polygon else 0,
                     }
                 )
             lng += step_lng
@@ -132,10 +133,12 @@ def split_cell_quadtree(
     max_zoom: int = 18,
     overlap_ratio: float = 0.15,
     clip_bbox: Optional[Tuple[float, float, float, float]] = None,
+    use_tehran_polygon: Optional[bool] = None,
 ) -> List[Dict[str, Any]]:
     """Splits a saturated cell into 4 overlapping child quadrants (SW, SE, NW, NE)."""
     next_zoom = min(int(cell["zoom"]) + 1, max_zoom)
     next_depth = int(cell["depth"]) + 1
+    apply_polygon = bool(cell.get("use_polygon", 1)) if use_tehran_polygon is None else use_tehran_polygon
 
     lat_min, lat_max = float(cell["lat_min"]), float(cell["lat_max"])
     lng_min, lng_max = float(cell["lng_min"]), float(cell["lng_max"])
@@ -159,7 +162,7 @@ def split_cell_quadtree(
 
     children: List[Dict[str, Any]] = []
     for tag, q_lat_min, q_lat_max, q_lng_min, q_lng_max in quadrants:
-        if not cell_intersects_polygon(q_lat_min, q_lat_max, q_lng_min, q_lng_max):
+        if apply_polygon and not cell_intersects_polygon(q_lat_min, q_lat_max, q_lng_min, q_lng_max):
             continue
         children.append(
             {
@@ -176,6 +179,7 @@ def split_cell_quadtree(
                 "center_lat": round((q_lat_min + q_lat_max) / 2.0, 6),
                 "center_lng": round((q_lng_min + q_lng_max) / 2.0, 6),
                 "zoom": next_zoom,
+                "use_polygon": 1 if apply_polygon else 0,
             }
         )
     return children

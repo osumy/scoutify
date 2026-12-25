@@ -1,6 +1,6 @@
 """Configuration for Scoutify: Tehran Google Maps venue discovery (Level 1)."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import os
 from pathlib import Path
 from typing import List, Tuple
@@ -23,7 +23,6 @@ START_ZOOM: int = 15          # ~3.4 x 3.1 km visible map area at 1280x800 (35.7
 MAX_ZOOM: int = 18            # ~0.40 x 0.36 km (0 cells >=95 seed venues at z18!)
 OVERLAP_RATIO: float = 0.15   # 15% overlap between adjacent cells
 SPLIT_IN_BOUNDS_CAP: int = 95
-SPLIT_RAW_CAP: int = 110
 MAX_CELL_ATTEMPTS: int = 3
 
 # Keywords (waved)
@@ -56,7 +55,7 @@ class PacingConfig:
     cell_delay_max: float = 9.0
     scroll_delay_min: float = 1.5
     scroll_delay_max: float = 2.8
-    max_scrolls_per_cell: int = 16
+    max_scrolls_per_cell: int = 24
     static_height_stop_count: int = 3
     batch_cooldown_every: int = 25
     batch_cooldown_seconds: float = 90.0
@@ -69,4 +68,4 @@ class PacingConfig:
     consent_redirect_limit: int = 3
     empty_feeds_trip_limit: int = 2
     parse_errors_trip_limit: int = 5
-    locales_to_test: List[str] = field(default_factory=lambda: ["fa", "en"])
+    limited_view_trip_limit: int = 2
