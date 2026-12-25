@@ -14,6 +14,7 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.ids import extract_coords_from_url, extract_place_identifiers, has_pin_coords
+from src.normalizer import normalize_phone
 
 XSSI_PREFIX_RE = re.compile(r"^\)\]\}'\s*,?\s*\n?")
 FID_STRICT_RE = re.compile(r"^0x[0-9a-fA-F]+:0x[0-9a-fA-F]+$")
@@ -81,8 +82,8 @@ def _looks_like_coords_pair(obj: Any) -> Optional[Tuple[float, float]]:
         and len(obj) >= 4
         and obj[0] is None
         and obj[1] is None
-        and isinstance(obj[2], (int, float))
-        and isinstance(obj[3], (int, float))
+        and type(obj[2]) in (int, float)
+        and type(obj[3]) in (int, float)
     ):
         lat, lng = float(obj[2]), float(obj[3])
         if -90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0 and not (lat == 0.0 and lng == 0.0):
@@ -149,13 +150,16 @@ def extract_rpc_stats_and_places(payload: Any) -> List[Dict[str, Any]]:
                     kgmid = None
                     is_perm_closed = 0
                     is_temp_closed = 0
+                    phone_norm = None
 
                     def _scan_meta(val: Any, d: int = 0) -> None:
-                        nonlocal place_id, kgmid, is_perm_closed, is_temp_closed
+                        nonlocal place_id, kgmid, is_perm_closed, is_temp_closed, phone_norm
                         if d > 3:
                             return
                         if isinstance(val, str):
-                            if not place_id and PLACE_ID_STRICT_RE.match(val):
+                            if val.startswith("tel:") and not phone_norm:
+                                phone_norm = normalize_phone(val[4:])
+                            elif not place_id and PLACE_ID_STRICT_RE.match(val):
                                 place_id = val
                             elif not kgmid and KGMID_STRICT_RE.match(val):
                                 kgmid = val
@@ -184,6 +188,7 @@ def extract_rpc_stats_and_places(payload: Any) -> List[Dict[str, Any]]:
                                 "kgmid": kgmid,
                                 "title": title,
                                 "category": categories,
+                                "phone_norm": phone_norm,
                                 "address_snippet": address_snippet,
                                 "lat": lat,
                                 "lng": lng,
@@ -196,6 +201,8 @@ def extract_rpc_stats_and_places(payload: Any) -> List[Dict[str, Any]]:
                             }
                         else:
                             entry = found[fid]
+                            if phone_norm and not entry.get("phone_norm"):
+                                entry["phone_norm"] = phone_norm
                             if not entry.get("title") and title:
                                 entry["title"] = title
                             if not entry.get("place_id") and place_id:
@@ -257,6 +264,7 @@ def parse_dom_feed_cards(raw_cards: List[Dict[str, Any]]) -> List[Dict[str, Any]
                 "kgmid": ids["kgmid"],
                 "title": title,
                 "category": card.get("category"),
+                "phone_norm": normalize_phone(card.get("phone")),
                 "rating": card.get("rating"),
                 "reviews_count": card.get("reviews_count"),
                 "address_snippet": card.get("address"),

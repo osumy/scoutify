@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
-from src.ids import fid_to_cid_and_place_id
+from src.ids import extract_coords_from_url, fid_to_cid_and_place_id, has_pin_coords
 
 
 def utc_now_iso() -> str:
@@ -112,6 +112,8 @@ class ScoutifyDB:
             CREATE INDEX IF NOT EXISTS idx_cells_status ON cells(status, wave, depth);
             CREATE INDEX IF NOT EXISTS idx_cells_parent ON cells(parent_id);
             CREATE INDEX IF NOT EXISTS idx_places_fid ON raw_places(fid);
+            CREATE INDEX IF NOT EXISTS idx_places_pid ON raw_places(place_id);
+            CREATE INDEX IF NOT EXISTS idx_places_cid ON raw_places(cid);
             CREATE INDEX IF NOT EXISTS idx_places_organic ON raw_places(seen_organic);
             CREATE INDEX IF NOT EXISTS idx_places_coords ON raw_places(lat, lng);
             CREATE INDEX IF NOT EXISTS idx_match_status ON match_results(status);
@@ -121,6 +123,28 @@ class ScoutifyDB:
         # Backward-compatible migrations for pre-existing SQLite databases
         self._ensure_column("cells", "use_polygon", "INTEGER NOT NULL DEFAULT 1")
         self._ensure_column("raw_places", "coord_source", "TEXT")
+        self._ensure_column("raw_places", "phone_norm", "TEXT")
+        self._ensure_column("match_results", "reason", "TEXT")
+        for row in self.con.execute("SELECT place_key, google_maps_url FROM raw_places WHERE coord_source IS NULL").fetchall():
+            url = row["google_maps_url"]
+            if has_pin_coords(url):
+                self.con.execute(
+                    "UPDATE raw_places SET lat=?, lng=?, coord_source='pin' WHERE place_key=?",
+                    (*extract_coords_from_url(url), row["place_key"]),
+                )
+            else:
+                self.con.execute("UPDATE raw_places SET coord_source='unknown' WHERE place_key=?", (row["place_key"],))
+        # A previous version wrote a successful status even after parser failures.
+        if self.con.execute("PRAGMA user_version").fetchone()[0] == 0:
+            self.con.execute(
+                """UPDATE cells SET status='retry_later', attempts=0,
+                          last_error=CASE WHEN organic_count=0 THEN 'empty_feed'
+                                          WHEN last_error='dom_unavailable' THEN last_error
+                                          ELSE 'incomplete_scroll' END
+                   WHERE status='done' AND (last_error='dom_unavailable'
+                        OR organic_count=0 OR reached_end=0)"""
+            )
+            self.con.execute("PRAGMA user_version=1")
         self.con.commit()
 
     def _ensure_column(self, table: str, column: str, definition: str) -> None:
@@ -128,7 +152,7 @@ class ScoutifyDB:
         if column not in existing:
             self.con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
-    def seed_cells(self, cells: Iterable[Dict[str, Any]]) -> int:
+    def seed_cells(self, cells: Iterable[Dict[str, Any]], *, commit: bool = True) -> int:
         now = utc_now_iso()
         inserted = 0
         cur = self.con.cursor()
@@ -160,7 +184,8 @@ class ScoutifyDB:
                 ),
             )
             inserted += cur.rowcount
-        self.con.commit()
+        if commit:
+            self.con.commit()
         return inserted
 
     def fetch_pending_cells(
@@ -204,7 +229,9 @@ class ScoutifyDB:
             cur = self.con.execute(
                 """
                 UPDATE cells SET status='pending', attempts=0, updated_at=?
-                WHERE status IN ('done', 'capped_max_zoom') AND reached_end = 0
+                WHERE (status IN ('done', 'capped_max_zoom') AND reached_end = 0)
+                   OR (status IN ('retry_later','failed') AND last_error IN
+                       ('empty_feed','parse_errors','incomplete_scroll','dom_unavailable'))
                 """,
                 (now,),
             )
@@ -235,6 +262,7 @@ class ScoutifyDB:
         reached_end: bool = False,
         error: Optional[str] = None,
         increment_attempts: bool = True,
+        commit: bool = True,
     ) -> None:
         self.con.execute(
             """
@@ -267,7 +295,8 @@ class ScoutifyDB:
                 cell_id,
             ),
         )
-        self.con.commit()
+        if commit:
+            self.con.commit()
 
     def upsert_places(
         self,
@@ -275,155 +304,90 @@ class ScoutifyDB:
         cell_id: str,
         keyword: str,
         hl: str,
+        *,
+        commit: bool = True,
     ) -> int:
         """Upserts discovered places, merging RPC + DOM fields and tracking organic vs sponsored-only."""
         now = utc_now_iso()
         new_count = 0
-        cur = self.con.cursor()
-
         for p in places:
             fid = (p.get("fid") or "").lower() or None
-            place_id = p.get("place_id") or None
-            cid = p.get("cid") or None
-            if fid and (not cid or not place_id):
-                d_cid, d_pid = fid_to_cid_and_place_id(fid)
-                cid = cid or d_cid
-                place_id = place_id or d_pid
+            derived_cid, derived_pid = fid_to_cid_and_place_id(fid)
+            pid = p.get("place_id") or derived_pid
+            cid = str(p.get("cid") or derived_cid or "") or None
+            key = fid or pid or (f"cid:{cid}" if cid else None)
+            if not key:
+                title = (p.get("title") or "unknown").strip().lower()
+                lat = f"{p['lat']:.5f}" if p.get("lat") is not None else "0"
+                lng = f"{p['lng']:.5f}" if p.get("lng") is not None else "0"
+                key = f"fallback:{title}:{lat}:{lng}"
 
-            if fid:
-                place_key = fid
-            elif place_id:
-                place_key = place_id
+            # Look up every strong identifier, including when a later capture supplies
+            # the missing link between two formerly independent records.
+            rows = self.con.execute(
+                """SELECT * FROM raw_places WHERE place_key=? OR fid=? OR place_id=?
+                   OR place_id=? OR cid=? ORDER BY first_seen_at, place_key""",
+                (key, fid, pid, derived_pid, cid),
+            ).fetchall()
+            sponsored = bool(p.get("is_sponsored"))
+            verified = not sponsored and p.get("organic_verified", p.get("source") != "rpc")
+            has_coords = p.get("lat") is not None and p.get("lng") is not None
+            record = {
+                "place_key": key, "fid": fid, "place_id": pid, "cid": cid, "kgmid": p.get("kgmid"),
+                "title": p.get("title"), "category": p.get("category"), "phone_norm": p.get("phone_norm"),
+                "lat": p.get("lat"), "lng": p.get("lng"),
+                "coord_source": p.get("coord_source") or ("pin" if has_coords else "none"),
+                "rating": p.get("rating"), "reviews_count": p.get("reviews_count"),
+                "address_snippet": p.get("address_snippet"),
+                "is_perm_closed": int(bool(p.get("is_perm_closed"))),
+                "is_temp_closed": int(bool(p.get("is_temp_closed"))),
+                "is_sponsored_only": int(sponsored), "seen_organic": int(verified),
+                "google_maps_url": p.get("google_maps_url") or (f"https://www.google.com/maps?cid={cid}" if cid else None),
+                "source_cell_id": cell_id, "source_keyword": keyword, "source_hl": hl,
+                "first_seen_at": now, "last_seen_at": now,
+            }
+            if rows:
+                # The oldest key is stable for downstream consumers. Discard stale
+                # decisions when aliases coalesce, then recompute in run_match.
+                for row in reversed(rows):
+                    self._merge_previous(record, row)
+                for duplicate in rows[1:]:
+                    self.con.execute("DELETE FROM match_results WHERE place_key=?", (duplicate["place_key"],))
+                    self.con.execute("DELETE FROM raw_places WHERE place_key=?", (duplicate["place_key"],))
+                self.con.execute("DELETE FROM match_results WHERE place_key=?", (record["place_key"],))
+                fields = ", ".join(f"{k}=:{k}" for k in record if k != "place_key")
+                self.con.execute(f"UPDATE raw_places SET {fields} WHERE place_key=:place_key", record)
             else:
-                title_part = (p.get("title") or "unknown").strip().lower()
-                lat_part = f"{p.get('lat', 0):.5f}" if p.get("lat") is not None else "0"
-                lng_part = f"{p.get('lng', 0):.5f}" if p.get("lng") is not None else "0"
-                place_key = f"fallback:{title_part}:{lat_part}:{lng_part}"
-
-            is_sponsored = 1 if p.get("is_sponsored") else 0
-            seen_organic = 0 if is_sponsored else 1
-
-            # Build canonical place URL if missing (useful for Level 2 extraction later)
-            gmaps_url = p.get("google_maps_url") or None
-            if not gmaps_url and cid:
-                gmaps_url = f"https://www.google.com/maps?cid={cid}"
-
-            in_coord_source = p.get("coord_source") or ("pin" if p.get("lat") is not None and p.get("lng") is not None else "none")
-            existing = cur.execute(
-                "SELECT seen_organic, is_sponsored_only, lat, lng, coord_source FROM raw_places WHERE place_key = ?",
-                (place_key,),
-            ).fetchone()
-
-            if existing is None:
-                cur.execute(
-                    """
-                    INSERT INTO raw_places (
-                        place_key, fid, place_id, cid, kgmid, title, category,
-                        lat, lng, coord_source, rating, reviews_count, address_snippet,
-                        is_perm_closed, is_temp_closed, is_sponsored_only, seen_organic,
-                        google_maps_url, source_cell_id, source_keyword, source_hl,
-                        first_seen_at, last_seen_at
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                    """,
-                    (
-                        place_key,
-                        fid,
-                        place_id,
-                        cid,
-                        p.get("kgmid"),
-                        p.get("title"),
-                        p.get("category"),
-                        p.get("lat"),
-                        p.get("lng"),
-                        in_coord_source,
-                        p.get("rating"),
-                        p.get("reviews_count"),
-                        p.get("address_snippet"),
-                        1 if p.get("is_perm_closed") else 0,
-                        1 if p.get("is_temp_closed") else 0,
-                        0 if seen_organic else 1,
-                        seen_organic,
-                        gmaps_url,
-                        cell_id,
-                        keyword,
-                        hl,
-                        now,
-                        now,
-                    ),
-                )
+                columns = ", ".join(record)
+                values = ", ".join(f":{k}" for k in record)
+                self.con.execute(f"INSERT INTO raw_places ({columns}) VALUES ({values})", record)
                 new_count += 1
-            else:
-                merged_organic = 1 if (existing["seen_organic"] or seen_organic) else 0
-                upgrading_from_sponsored = existing["is_sponsored_only"] == 1 and seen_organic == 1
-                upgrade_coords = (
-                    (existing["lat"] is None or existing["lng"] is None or existing["coord_source"] == "viewport")
-                    and p.get("lat") is not None
-                    and p.get("lng") is not None
-                    and in_coord_source != "viewport"
-                )
-                cur.execute(
-                    """
-                    UPDATE raw_places SET
-                        place_id = COALESCE(raw_places.place_id, ?),
-                        cid = COALESCE(raw_places.cid, ?),
-                        kgmid = COALESCE(raw_places.kgmid, ?),
-                        title = CASE WHEN ? THEN COALESCE(?, raw_places.title) ELSE COALESCE(raw_places.title, ?) END,
-                        category = COALESCE(raw_places.category, ?),
-                        lat = CASE WHEN ? THEN ? ELSE COALESCE(raw_places.lat, ?) END,
-                        lng = CASE WHEN ? THEN ? ELSE COALESCE(raw_places.lng, ?) END,
-                        coord_source = CASE WHEN ? THEN ? ELSE COALESCE(raw_places.coord_source, ?) END,
-                        rating = COALESCE(?, raw_places.rating),
-                        reviews_count = COALESCE(?, raw_places.reviews_count),
-                        address_snippet = COALESCE(raw_places.address_snippet, ?),
-                        is_perm_closed = MAX(raw_places.is_perm_closed, ?),
-                        is_temp_closed = MAX(raw_places.is_temp_closed, ?),
-                        seen_organic = ?,
-                        is_sponsored_only = ?,
-                        source_cell_id = CASE WHEN ? THEN ? ELSE raw_places.source_cell_id END,
-                        source_keyword = CASE WHEN ? THEN ? ELSE raw_places.source_keyword END,
-                        source_hl = CASE WHEN ? THEN ? ELSE raw_places.source_hl END,
-                        google_maps_url = COALESCE(raw_places.google_maps_url, ?),
-                        last_seen_at = ?
-                    WHERE place_key = ?
-                    """,
-                    (
-                        place_id,
-                        cid,
-                        p.get("kgmid"),
-                        1 if upgrading_from_sponsored else 0,
-                        p.get("title"),
-                        p.get("title"),
-                        p.get("category"),
-                        1 if upgrade_coords else 0,
-                        p.get("lat"),
-                        p.get("lat"),
-                        1 if upgrade_coords else 0,
-                        p.get("lng"),
-                        p.get("lng"),
-                        1 if upgrade_coords else 0,
-                        in_coord_source,
-                        in_coord_source,
-                        p.get("rating"),
-                        p.get("reviews_count"),
-                        p.get("address_snippet"),
-                        1 if p.get("is_perm_closed") else 0,
-                        1 if p.get("is_temp_closed") else 0,
-                        merged_organic,
-                        0 if merged_organic else 1,
-                        1 if upgrading_from_sponsored else 0,
-                        cell_id,
-                        1 if upgrading_from_sponsored else 0,
-                        keyword,
-                        1 if upgrading_from_sponsored else 0,
-                        hl,
-                        gmaps_url,
-                        now,
-                        place_key,
-                    ),
-                )
-
-        self.con.commit()
+        if commit:
+            self.con.commit()
         return new_count
+
+    @staticmethod
+    def _merge_previous(record: dict, row: sqlite3.Row) -> None:
+        record["place_key"] = row["place_key"]
+        record["first_seen_at"] = row["first_seen_at"]
+        if row["seen_organic"] or not record["seen_organic"]:
+            for name in ("title", "source_cell_id", "source_keyword", "source_hl"):
+                record[name] = row[name] or record[name]
+        for name in ("fid", "cid", "kgmid", "title", "category", "address_snippet", "phone_norm",
+                     "rating", "reviews_count", "google_maps_url"):
+            if record[name] is None:
+                record[name] = row[name]
+        if row["place_id"] and (not record["place_id"] or
+                                record["place_id"] == fid_to_cid_and_place_id(record["fid"])[1]):
+            record["place_id"] = row["place_id"]
+        if row["coord_source"] == "pin" or record["lat"] is None:
+            for name in ("lat", "lng", "coord_source"):
+                record[name] = row[name]
+        for name in ("is_perm_closed", "is_temp_closed", "seen_organic"):
+            record[name] = max(row[name] or 0, record[name])
+        record["is_sponsored_only"] = int(
+            not record["seen_organic"] and (row["is_sponsored_only"] or record["is_sponsored_only"])
+        )
 
     def get_stats(self) -> Dict[str, Any]:
         cell_stats = {
@@ -438,7 +402,9 @@ class ScoutifyDB:
             for r in self.con.execute("SELECT status, COUNT(*) AS cnt FROM match_results GROUP BY status").fetchall()
         }
         incomplete_scroll = self.con.execute(
-            "SELECT COUNT(*) FROM cells WHERE status IN ('done', 'capped_max_zoom') AND reached_end = 0"
+            """SELECT COUNT(*) FROM cells WHERE (status IN ('done', 'capped_max_zoom') AND reached_end = 0)
+               OR (status IN ('failed','retry_later') AND last_error IN
+                   ('empty_feed','parse_errors','incomplete_scroll','dom_unavailable'))"""
         ).fetchone()[0]
         capped_cells = self.con.execute(
             "SELECT COUNT(*) FROM cells WHERE status = 'capped_max_zoom' OR (status = 'done' AND hit_cap = 1)"
@@ -454,5 +420,6 @@ class ScoutifyDB:
             "raw_places_total": total_places,
             "raw_places_organic": organic_places,
             "raw_places_sponsored_only": sponsored_only,
+            "raw_places_unverified": total_places - organic_places - sponsored_only,
             "matches": match_stats,
         }

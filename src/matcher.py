@@ -238,7 +238,10 @@ def match_place_against_seeds(
     best_tuple = None
     best_seed: Optional[SeedVenue] = None
 
-    has_coords = lat is not None and lng is not None
+    has_coords = (lat is not None and lng is not None
+                  and -90 <= lat <= 90 and -180 <= lng <= 180 and (lat, lng) != (0, 0))
+    if not has_coords and not phone_norm:
+        return MatchOutcome(None, "review_needed", "none", 0.0, None, False, 0.0, None, None)
     if has_coords and spatial_index is not None:
         bx = int(math.floor(lat / bucket_deg))
         by = int(math.floor(lng / bucket_deg))
@@ -268,7 +271,7 @@ def match_place_against_seeds(
     if best_tuple is None or best_seed is None:
         return MatchOutcome(
             matched_venue_id=None,
-            status="new_candidate",
+            status="new_candidate" if has_coords else "review_needed",
             match_tier="none",
             name_score=0.0,
             dist_m=None,
@@ -286,8 +289,10 @@ def match_place_against_seeds(
             status = "matched_inactive"
         elif best_seed.moderation_status == "pending":
             status = "matched_pending"
-        else:
+        elif best_seed.moderation_status == "approved":
             status = "matched_approved"
+        else:
+            status = "review_needed"
     else:
         status = "review_needed"
 

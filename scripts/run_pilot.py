@@ -20,17 +20,15 @@ import sys
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
-from urllib.parse import quote_plus
+from typing import Any, Dict, List, Set
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from config import CONSENT_COOKIES, PacingConfig
-from src.browser import DOM_CARD_EXTRACT_JS, END_OF_LIST_MARKERS
-from src.ids import fid_to_cid_and_place_id
-from src.parser import extract_rpc_stats_and_places, parse_dom_feed_cards, safe_load_gmaps_json
+from config import PacingConfig
+from src.browser import ScoutBrowser
+from src.grid import meters_to_lat_lng_delta
 
 # Two representative Tehran pilot centers (dense urban cores)
 PILOT_CENTERS = {
@@ -48,7 +46,7 @@ class ProbeResult:
     zoom: int
     keyword: str
     hl: str
-    status: str  # ok | single_place | blocked | error
+    status: str
     elapsed_s: float
     scrolls_done: int
     reached_end: bool
@@ -61,286 +59,59 @@ class ProbeResult:
     sample_categories: List[str]
     notes: str
     fids: List[str]
-
-
-async def scroll_feed_safely(page: Any, pacing: PacingConfig) -> tuple[int, bool, List[Dict[str, Any]]]:
-    """Scrolls `div[role="feed"]` until end marker or 3 static height checks, capturing DOM incrementally."""
-    scrolls = 0
-    static_hits = 0
-    last_height = -1
-    reached_end = False
-    captured_dom: List[Dict[str, Any]] = []
-
-    try:
-        feed = page.locator('div[role="feed"]').first
-        await feed.wait_for(state="visible", timeout=12_000)
-    except Exception:
-        return 0, False, captured_dom
-
-    captured_dom.extend(await extract_dom_cards(page))
-
-    for _ in range(pacing.max_scrolls_per_cell):
-        info = await page.evaluate(
-            """() => {
-                const feed = document.querySelector('div[role="feed"]');
-                if (!feed) return null;
-                feed.scrollTop = feed.scrollHeight;
-                return {
-                    scrollHeight: feed.scrollHeight,
-                    textTail: (feed.innerText || '').slice(-450).toLowerCase()
-                };
-            }"""
-        )
-        scrolls += 1
-        if not info:
-            break
-        tail = info.get("textTail", "")
-        if any(m in tail for m in END_OF_LIST_MARKERS):
-            reached_end = True
-            break
-
-        await asyncio.sleep(random.uniform(pacing.scroll_delay_min, pacing.scroll_delay_max))
-        captured_dom.extend(await extract_dom_cards(page))
-
-        h = await page.evaluate("() => document.querySelector('div[role=\"feed\"]')?.scrollHeight || 0")
-        if h == last_height:
-            static_hits += 1
-            if static_hits >= pacing.static_height_stop_count:
-                break
-        else:
-            static_hits = 0
-            last_height = h
-
-    captured_dom.extend(await extract_dom_cards(page))
-    return scrolls, reached_end, captured_dom
-
-
-async def extract_dom_cards(page: Any) -> List[Dict[str, Any]]:
-    return await page.evaluate(DOM_CARD_EXTRACT_JS)
-
-
-async def run_probe_on_page(
-    page: Any,
-    engine: str,
-    center_name: str,
-    lat: float,
-    lng: float,
-    zoom: int,
-    keyword: str,
-    hl: str,
-    pacing: PacingConfig,
-) -> ProbeResult:
-    t0 = time.perf_counter()
-    rpc_responses_seen = 0
-    rpc_places: List[Dict[str, Any]] = []
-    block_reason: Optional[str] = None
-    pending_tasks: Set[asyncio.Task] = set()
-
-    async def handle_response(resp: Any) -> None:
-        nonlocal rpc_responses_seen, block_reason
-        url = resp.url
-        if "google.com/sorry" in url:
-            block_reason = "redirect_sorry"
-            return
-        if resp.status in (429, 503) and "google.com" in url:
-            block_reason = f"http_{resp.status}"
-            return
-        if "tbm=map" in url or "/maps/rpc/" in url or "/search?tbm=map" in url:
-            if resp.status == 200:
-                rpc_responses_seen += 1
-                try:
-                    body = await resp.text()
-                    data = safe_load_gmaps_json(body, pacing.max_rpc_payload_bytes)
-                    if data is not None:
-                        rpc_places.extend(extract_rpc_stats_and_places(data))
-                except Exception:
-                    pass
-
-    def on_response(resp: Any) -> None:
-        t = asyncio.create_task(handle_response(resp))
-        pending_tasks.add(t)
-        t.add_done_callback(pending_tasks.discard)
-
-    page.on("response", on_response)
-    notes = ""
-    scrolls = 0
-    reached_end = False
-    dom_cards: List[Dict[str, Any]] = []
-    status = "ok"
-
-    try:
-        search_url = f"https://www.google.com/maps/search/{quote_plus(keyword)}/@{lat},{lng},{zoom}z?hl={hl}"
-        await page.goto(search_url, wait_until="domcontentloaded", timeout=pacing.page_timeout_ms)
-        await asyncio.sleep(2.5)
-
-        cur_url = page.url
-        if "google.com/sorry" in cur_url:
-            block_reason = "redirect_sorry"
-        elif "consent.google." in cur_url:
-            notes = f"consent_redirect:{cur_url[:60]}"
-            try:
-                btn = page.locator("form[action*='consent'] button, button:has-text('Accept all'), button:has-text('قبول همه')").first
-                if await btn.count() > 0:
-                    await btn.click(timeout=4000)
-                    await asyncio.sleep(2.5)
-            except Exception:
-                pass
-
-        if block_reason:
-            status = "blocked"
-            notes = block_reason
-        elif "/maps/place/" in page.url:
-            status = "single_place"
-            notes = "redirected_to_single_place"
-        else:
-            scrolls, reached_end, dom_raw = await scroll_feed_safely(page, pacing)
-            dom_cards = parse_dom_feed_cards(dom_raw)
-
-        if pending_tasks:
-            await asyncio.wait(list(pending_tasks), timeout=2.5)
-
-        # Also check for visible CAPTCHA iframe
-        has_captcha = await page.locator("iframe[src*='recaptcha']").count()
-        if has_captcha > 0:
-            status = "blocked"
-            notes = "captcha_iframe"
-    except Exception as exc:
-        status = "error"
-        notes = f"{type(exc).__name__}: {str(exc)[:140]}"
-    finally:
-        try:
-            page.remove_listener("response", on_response)
-        except Exception:
-            pass
-
-    fid_set: Set[str] = set()
-    cats: Dict[str, int] = {}
-    sponsored = 0
-    perm_closed = 0
-
-    for c in dom_cards:
-        if c.get("is_sponsored"):
-            sponsored += 1
-        if c.get("is_perm_closed"):
-            perm_closed += 1
-        if c.get("fid"):
-            fid_set.add(c["fid"])
-        if c.get("category"):
-            cats[c["category"]] = cats.get(c["category"], 0) + 1
-
-    for r in rpc_places:
-        if r.get("fid"):
-            fid_set.add(r["fid"])
-        if r.get("category"):
-            cats[r["category"]] = cats.get(r["category"], 0) + 1
-
-    top_cats = [k for k, _ in sorted(cats.items(), key=lambda kv: kv[1], reverse=True)[:5]]
-
-    # Sanity-check offline ID derivation on first fid
-    if fid_set and not notes:
-        sample_fid = next(iter(fid_set))
-        cid, pid = fid_to_cid_and_place_id(sample_fid)
-        notes = f"sample_id_ok={bool(cid and pid)}"
-
-    elapsed = round(time.perf_counter() - t0, 2)
-    return ProbeResult(
-        engine=engine,
-        center_name=center_name,
-        lat=lat,
-        lng=lng,
-        zoom=zoom,
-        keyword=keyword,
-        hl=hl,
-        status=status,
-        elapsed_s=elapsed,
-        scrolls_done=scrolls,
-        reached_end=reached_end,
-        rpc_responses_seen=rpc_responses_seen,
-        rpc_places_count=len(rpc_places),
-        dom_cards_count=len(dom_cards),
-        unique_fids=len(fid_set),
-        sponsored_count=sponsored,
-        perm_closed_count=perm_closed,
-        sample_categories=top_cats,
-        notes=notes,
-        fids=sorted(fid_set),
-    )
+    limited_notice: str | None
+    fields_present: Dict[str, int]
+    verified_in_bounds: int
 
 
 async def run_engine(engine: str, probes: List[tuple], pacing: PacingConfig) -> List[ProbeResult]:
-    results: List[ProbeResult] = []
-    if engine == "patchright":
-        from patchright.async_api import async_playwright
-
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(
-                headless=True,
-                args=[
-                    "--no-sandbox",
-                    "--disable-setuid-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-blink-features=AutomationControlled",
-                ],
-            )
-            ctx = await browser.new_context(
-                viewport={"width": pacing.viewport_width, "height": pacing.viewport_height},
-                timezone_id="Asia/Tehran",
-            )
-            await ctx.add_cookies(CONSENT_COOKIES)
-            page = await ctx.new_page()
-            await page.route(
-                "**/*",
-                lambda r: r.abort() if r.request.resource_type in pacing.blocked_resource_types else r.continue_(),
-            )
-
-            for idx, (cname, lat, lng, zoom, kw, hl) in enumerate(probes):
-                print(f"[{engine}] ({idx+1}/{len(probes)}) {cname} z={zoom} kw='{kw}' hl={hl} ...")
-                res = await run_probe_on_page(page, engine, cname, lat, lng, zoom, kw, hl, pacing)
-                print(
-                    f"   -> status={res.status} time={res.elapsed_s}s scrolls={res.scrolls_done} "
-                    f"dom={res.dom_cards_count} rpc={res.rpc_places_count} uniq_fids={res.unique_fids} "
-                    f"end={res.reached_end} notes={res.notes}"
-                )
-                results.append(res)
-                if res.status == "blocked":
-                    print(f"[{engine}] CIRCUIT BREAKER TRIPPED ({res.notes}) — stopping engine.")
-                    break
-                if idx + 1 < len(probes):
-                    await asyncio.sleep(random.uniform(pacing.cell_delay_min, pacing.cell_delay_max))
-
-            await browser.close()
-    elif engine == "camoufox":
-        from camoufox.async_api import AsyncCamoufox
-
-        async with AsyncCamoufox(headless=True) as browser:
-            ctx = await browser.new_context(
-                viewport={"width": pacing.viewport_width, "height": pacing.viewport_height},
-                timezone_id="Asia/Tehran",
-            )
-            await ctx.add_cookies(CONSENT_COOKIES)
-            page = await ctx.new_page()
-            await page.route(
-                "**/*",
-                lambda r: r.abort() if r.request.resource_type in pacing.blocked_resource_types else r.continue_(),
-            )
-
-            for idx, (cname, lat, lng, zoom, kw, hl) in enumerate(probes):
-                print(f"[{engine}] ({idx+1}/{len(probes)}) {cname} z={zoom} kw='{kw}' hl={hl} ...")
-                res = await run_probe_on_page(page, engine, cname, lat, lng, zoom, kw, hl, pacing)
-                print(
-                    f"   -> status={res.status} time={res.elapsed_s}s scrolls={res.scrolls_done} "
-                    f"dom={res.dom_cards_count} rpc={res.rpc_places_count} uniq_fids={res.unique_fids} "
-                    f"end={res.reached_end} notes={res.notes}"
-                )
-                results.append(res)
-                if res.status == "blocked":
-                    print(f"[{engine}] CIRCUIT BREAKER TRIPPED ({res.notes}) — stopping engine.")
-                    break
-                if idx + 1 < len(probes):
-                    await asyncio.sleep(random.uniform(pacing.cell_delay_min, pacing.cell_delay_max))
-    else:
-        raise ValueError(f"Unknown engine: {engine}")
-
+    """Exercise the production scanner so the pilot sees the same blocks and ad flags."""
+    results = []
+    browser = ScoutBrowser(engine=engine, pacing=pacing)
+    try:
+        await browser.start()
+        for idx, (center, lat, lng, zoom, keyword, hl) in enumerate(probes):
+            if idx:
+                await asyncio.sleep(random.uniform(pacing.cell_delay_min, pacing.cell_delay_max))
+            print(f"[{engine}] {center} z={zoom} kw={keyword} hl={hl}")
+            scale = 2 ** (15 - zoom)
+            dy, _ = meters_to_lat_lng_delta(1450 * scale, lat)
+            _, dx = meters_to_lat_lng_delta(1600 * scale, lat)
+            start = time.perf_counter()
+            scan = await browser.scan_cell(dict(
+                center_lat=lat, center_lng=lng, zoom=zoom, keyword=keyword, hl=hl,
+                lat_min=lat-dy, lat_max=lat+dy, lng_min=lng-dx, lng_max=lng+dx,
+            ))
+            status = scan.status
+            notice = None
+            if scan.limited_view and status not in ("blocked", "error"):
+                status = "limited_view"
+                notice = await browser.inspect_limited_notice()
+            if status == "ok" and (scan.error or scan.parse_errors or not scan.reached_end or not scan.organic_count):
+                status = "incomplete"
+            fids = sorted({p["fid"] for p in scan.places if p.get("fid")})
+            results.append(ProbeResult(
+                engine=engine, center_name=center, lat=lat, lng=lng, zoom=zoom,
+                keyword=keyword, hl=hl, status=status, elapsed_s=round(time.perf_counter() - start, 2),
+                scrolls_done=scan.scrolls_done, reached_end=scan.reached_end,
+                rpc_responses_seen=scan.rpc_responses, rpc_places_count=scan.rpc_places_count,
+                dom_cards_count=scan.dom_cards_count, unique_fids=len(fids), fids=fids,
+                sponsored_count=sum(bool(p.get("is_sponsored")) for p in scan.places),
+                perm_closed_count=sum(bool(p.get("is_perm_closed")) for p in scan.places),
+                sample_categories=sorted({p["category"] for p in scan.places if p.get("category")})[:5],
+                notes=scan.error or f"parse_errors={scan.parse_errors}",
+                limited_notice=notice,
+                verified_in_bounds=scan.in_bounds_count,
+                fields_present={
+                    key: sum(p.get(key) is not None and p.get(key) != "" for p in scan.places)
+                    for key in ("title", "category", "lat", "lng", "phone_norm", "rating", "reviews_count")
+                },
+            ))
+            print(f"  {status} organic={scan.organic_count} end={scan.reached_end}")
+            if scan.status == "blocked" or scan.limited_view:
+                break
+    finally:
+        await browser.close()
     return results
 
 
@@ -380,7 +151,9 @@ async def main_async(args: argparse.Namespace) -> None:
             print(f"[{eng}] FAILED: {type(exc).__name__}: {exc}")
 
     # Compute keyword lift & locale overlap summary
-    summary: Dict[str, Any] = {"probes_run": len(all_results)}
+    complete = (len(all_results) == len(args.engines) * len(probes)
+                and all(r.status in ("ok", "single_place") for r in all_results))
+    summary: Dict[str, Any] = {"probes_run": len(all_results), "complete": complete}
     by_engine: Dict[str, List[ProbeResult]] = {}
     for r in all_results:
         by_engine.setdefault(r.engine, []).append(r)
@@ -389,14 +162,19 @@ async def main_async(args: argparse.Namespace) -> None:
         union_fids: Set[str] = set()
         per_kw: Dict[str, Set[str]] = {}
         for r in rlist:
+            if r.status not in ("ok", "single_place"):
+                continue
             s = set(r.fids)
             key = f"{r.center_name}:{r.keyword}:{r.hl}"
             per_kw[key] = s
             union_fids |= s
         # Lift vs baseline enghelab:کافه:fa
         base = per_kw.get("enghelab:کافه:fa", set())
-        lift = {k: len(v - base) for k, v in per_kw.items() if k != "enghelab:کافه:fa"}
+        lift = {k: len(v - base) for k, v in per_kw.items() if base and k != "enghelab:کافه:fa"}
         summary[eng] = {
+            "statuses": [r.status for r in rlist],
+            "limited_notices": [r.limited_notice for r in rlist if r.limited_notice],
+            "observed_unique_fids": len({fid for r in rlist for fid in r.fids}),
             "total_unique_fids": len(union_fids),
             "per_probe_count": {k: len(v) for k, v in per_kw.items()},
             "new_fids_vs_enghelab_cafe_fa": lift,
@@ -420,6 +198,8 @@ async def main_async(args: argparse.Namespace) -> None:
     print("\n=== SUMMARY ===")
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     print(f"Saved: {out_file}")
+    if not complete:
+        raise SystemExit(2)
 
 
 def main() -> None:

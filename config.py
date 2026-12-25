@@ -23,6 +23,8 @@ START_ZOOM: int = 15          # ~3.4 x 3.1 km visible map area at 1280x800 (35.7
 MAX_ZOOM: int = 18            # ~0.40 x 0.36 km (0 cells >=95 seed venues at z18!)
 OVERLAP_RATIO: float = 0.15   # 15% overlap between adjacent cells
 SPLIT_IN_BOUNDS_CAP: int = 95
+FEED_CAP_NEAR: int = 115
+SPLIT_MIN_LOCAL: int = 60
 MAX_CELL_ATTEMPTS: int = 3
 
 # Keywords (waved)

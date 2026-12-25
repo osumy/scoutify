@@ -6,7 +6,7 @@ import argparse
 import asyncio
 import json
 import random
-import sys
+from contextlib import closing
 from pathlib import Path
 
 from loguru import logger
@@ -21,18 +21,22 @@ from config import (
     OVERLAP_RATIO,
     PacingConfig,
     SCOUTIFY_DB_PATH,
+    SEED_DB_PATH,
+    FEED_CAP_NEAR,
+    SPLIT_MIN_LOCAL,
     SPLIT_IN_BOUNDS_CAP,
     START_ZOOM,
     TEHRAN_BBOX,
 )
-from src.browser import ScoutBrowser
+from src.browser import CellScanResult, ScoutBrowser
+from src.seeds import count_in_cell, load_density_points
 from src.db import ScoutifyDB
 from src.grid import generate_initial_grid, split_cell_quadtree
 
 
-def setup_logging() -> None:
+def setup_logging() -> int:
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    logger.add(
+    return logger.add(
         LOGS_DIR / "scoutify_{time:YYYY-MM-DD}.log",
         rotation="10 MB",
         retention="14 days",
@@ -65,9 +69,68 @@ def init_waves(db: ScoutifyDB, waves: list[int], use_polygon: bool = True) -> No
     logger.info(f"Total new cells added: {total_added}")
 
 
+def decide_cell(cell: dict, res: CellScanResult, known: int) -> tuple[str, str | None]:
+    """Split high-density partial feeds, retry other uncertain results with a hard limit."""
+    retry = "failed" if cell.get("attempts", 0) + 1 >= MAX_CELL_ATTEMPTS else "retry_later"
+    if res.status in ("blocked", "error"):
+        return retry, res.error or res.status
+    if res.limited_view or res.error:
+        return retry, "limited_view" if res.limited_view else res.error
+    if res.parse_errors:
+        return retry, "parse_errors"
+    if res.status == "no_results" and not known:
+        return "done", None
+    if not res.organic_count:
+        return retry, "empty_feed"
+    dense = (
+        res.in_bounds_count >= SPLIT_IN_BOUNDS_CAP
+        or known >= SPLIT_IN_BOUNDS_CAP
+        or (res.organic_count >= FEED_CAP_NEAR and res.in_bounds_count >= SPLIT_MIN_LOCAL)
+        or (not res.reached_end and res.in_bounds_count >= SPLIT_MIN_LOCAL
+            and res.organic_count >= SPLIT_IN_BOUNDS_CAP)
+    )
+    if dense:
+        return ("split" if cell["zoom"] < MAX_ZOOM else "capped_max_zoom"), None
+    if not res.reached_end:
+        return retry, "incomplete_scroll"
+    return "done", None
+
+
+def save_scan(db: ScoutifyDB, cell: dict, res: CellScanResult, known: int) -> str:
+    status, reason = decide_cell(cell, res, known)
+    cid = cell["cell_id"]
+    children = []
+    if status == "split":
+        children = split_cell_quadtree(cell, max_zoom=MAX_ZOOM, overlap_ratio=OVERLAP_RATIO, clip_bbox=TEHRAN_BBOX)
+        if not children:
+            status, reason = "failed", "no_child_coverage"
+    with db.con:
+        new_count = 0
+        if res.status not in ("blocked", "error"):
+            new_count = db.upsert_places(res.places, cid, cell["keyword"], cell["hl"], commit=False)
+        if children:
+            db.seed_cells(children, commit=False)
+        db.update_cell_status(
+            cid, status, raw_count=res.raw_count, organic_count=res.organic_count,
+            in_bounds_count=res.in_bounds_count, unique_new_count=new_count,
+            hit_cap=status in ("split", "capped_max_zoom"), limited_view=res.limited_view,
+            reached_end=res.reached_end, error=reason, commit=False,
+        )
+    logger.info(f"{cid}: {status} local={res.in_bounds_count} organic={res.organic_count} "
+                f"known={known} new={new_count} end={res.reached_end} reason={reason}")
+    return status
+
+
 async def run_scout(args: argparse.Namespace) -> None:
-    setup_logging()
-    db = ScoutifyDB(args.db)
+    sink = setup_logging()
+    try:
+        with closing(ScoutifyDB(args.db)) as db:
+            await process_queue(args, db)
+    finally:
+        logger.remove(sink)
+
+
+async def process_queue(args: argparse.Namespace, db: ScoutifyDB) -> None:
     pacing = PacingConfig(
         cell_delay_min=args.delay_min,
         cell_delay_max=args.delay_max,
@@ -88,17 +151,15 @@ async def run_scout(args: argparse.Namespace) -> None:
 
     if args.stats or args.dry_run:
         print(json.dumps(db.get_stats(), ensure_ascii=False, indent=2))
-        db.close()
         return
 
     if not db.fetch_pending_cells(limit=1, wave=args.wave, max_attempts=MAX_CELL_ATTEMPTS):
         logger.info("No pending cells to process.")
-        db.close()
         return
 
     logger.info(f"Starting scan (limit={args.limit}, max_scrolls={pacing.max_scrolls_per_cell}) with engine='{args.engine}' ...")
     browser = ScoutBrowser(engine=args.engine, pacing=pacing, headless=not args.headful)
-    await browser.start()
+    points = load_density_points(args.seed_db)
 
     processed = 0
     consecutive_empty = 0
@@ -106,6 +167,7 @@ async def run_scout(args: argparse.Namespace) -> None:
     consecutive_limited_view = 0
 
     try:
+        await browser.start()
         while processed < args.limit:
             batch = db.fetch_pending_cells(limit=1, wave=args.wave, max_attempts=MAX_CELL_ATTEMPTS)
             if not batch:
@@ -121,130 +183,18 @@ async def run_scout(args: argparse.Namespace) -> None:
 
             res = await browser.scan_cell(cell, max_scrolls=pacing.max_scrolls_per_cell)
 
-            if res.status == "blocked":
-                logger.error(f"CIRCUIT BREAKER TRIPPED on {cid}: {res.error} — stopping cleanly.")
-                db.update_cell_status(
-                    cid,
-                    "retry_later",
-                    error=res.error,
-                    limited_view=res.limited_view,
-                    increment_attempts=False,
-                )
+            save_scan(db, cell, res, count_in_cell(points, cell))
+            consecutive_limited_view = consecutive_limited_view + 1 if res.limited_view else 0
+            consecutive_empty = consecutive_empty + 1 if res.status == "ok" and not res.organic_count else 0
+            consecutive_parse_errors = consecutive_parse_errors + res.parse_errors if res.parse_errors else 0
+            if (res.status == "blocked" or consecutive_limited_view >= pacing.limited_view_trip_limit
+                    or consecutive_empty >= pacing.empty_feeds_trip_limit
+                    or consecutive_parse_errors >= pacing.parse_errors_trip_limit):
+                reason = "limited_view" if res.limited_view and res.status == "ok" else res.error or res.status
+                logger.warning(f"Scan paused at {cid}: {reason}, "
+                               f"limited={consecutive_limited_view}, empty={consecutive_empty}, "
+                               f"parse errors={consecutive_parse_errors}")
                 break
-
-            if res.status == "error":
-                logger.warning(f"Error on {cid}: {res.error}")
-                new_status = "failed" if (int(cell["attempts"]) + 1) >= MAX_CELL_ATTEMPTS else "retry_later"
-                db.update_cell_status(cid, new_status, error=res.error)
-                consecutive_limited_view = 0
-            else:
-                new_cnt = db.upsert_places(res.places, cid, cell["keyword"], cell["hl"])
-
-                if res.error == "dom_unavailable":
-                    logger.warning(
-                        f"   -> DOM feed unavailable on {cid}; saved {len(res.places)} RPC places "
-                        "(ad badges could not be verified from DOM)."
-                    )
-
-                # If Google silently switched to Limited View, keep discovered places but DO NOT
-                # mark the cell as `done` — requeue as retry_later and trip breaker if persistent.
-                if res.limited_view:
-                    consecutive_limited_view += 1
-                    db.update_cell_status(
-                        cid,
-                        "retry_later",
-                        raw_count=res.raw_count,
-                        organic_count=res.organic_count,
-                        in_bounds_count=res.in_bounds_count,
-                        unique_new_count=new_cnt,
-                        limited_view=True,
-                        reached_end=res.reached_end,
-                        error="limited_view",
-                        increment_attempts=False,
-                    )
-                    logger.warning(
-                        f"   -> LIMITED VIEW on {cid} (saved {new_cnt} new, requeued as retry_later; "
-                        f"streak={consecutive_limited_view}/{pacing.limited_view_trip_limit})"
-                    )
-                    if consecutive_limited_view >= pacing.limited_view_trip_limit:
-                        logger.error(
-                            f"CIRCUIT BREAKER TRIPPED: {consecutive_limited_view} consecutive limited_view cells — stopping cleanly."
-                        )
-                        break
-                    processed += 1
-                    if processed < args.limit:
-                        await asyncio.sleep(random.uniform(pacing.cell_delay_min, pacing.cell_delay_max))
-                    continue
-
-                consecutive_limited_view = 0
-
-                # Adaptive Quadtree split ONLY on ORGANIC in-bounds saturation!
-                # Sparse cells often suffer Google viewport bleed (e.g., 2 in-bounds / 120 total organic)
-                # and must NOT split unnecessarily.
-                hit_cap = res.in_bounds_count >= SPLIT_IN_BOUNDS_CAP
-                can_split = int(cell["zoom"]) < MAX_ZOOM and hit_cap
-
-                if can_split:
-                    children = split_cell_quadtree(
-                        cell, max_zoom=MAX_ZOOM, overlap_ratio=OVERLAP_RATIO, clip_bbox=TEHRAN_BBOX
-                    )
-                    added_children = db.seed_cells(children)
-                    db.update_cell_status(
-                        cid,
-                        "split",
-                        raw_count=res.raw_count,
-                        organic_count=res.organic_count,
-                        in_bounds_count=res.in_bounds_count,
-                        unique_new_count=new_cnt,
-                        hit_cap=True,
-                        limited_view=False,
-                        reached_end=res.reached_end,
-                        error=res.error,
-                    )
-                    logger.info(
-                        f"   -> SPLIT ({res.in_bounds_count} in-bounds / {res.organic_count} organic / {new_cnt} new) "
-                        f"into {added_children} child cells"
-                    )
-                else:
-                    final_status = "capped_max_zoom" if hit_cap else "done"
-                    if final_status == "capped_max_zoom":
-                        logger.warning(
-                            f"   -> CAPPED AT MAX_ZOOM={MAX_ZOOM} ({res.in_bounds_count} in-bounds / {res.organic_count} organic)"
-                        )
-                    db.update_cell_status(
-                        cid,
-                        final_status,
-                        raw_count=res.raw_count,
-                        organic_count=res.organic_count,
-                        in_bounds_count=res.in_bounds_count,
-                        unique_new_count=new_cnt,
-                        hit_cap=hit_cap,
-                        limited_view=False,
-                        reached_end=res.reached_end,
-                        error=res.error,
-                    )
-                    logger.info(
-                        f"   -> {final_status.upper()} ({res.status}) raw={res.raw_count} organic={res.organic_count} "
-                        f"in_bounds={res.in_bounds_count} new={new_cnt} end={res.reached_end} limited={res.limited_view}"
-                    )
-
-                # Track anomalies for circuit breaker
-                if res.organic_count == 0 and res.status == "ok":
-                    consecutive_empty += 1
-                else:
-                    consecutive_empty = 0
-
-                if res.parse_errors > 0 and res.organic_count == 0:
-                    consecutive_parse_errors += res.parse_errors
-                else:
-                    consecutive_parse_errors = 0
-
-                if consecutive_empty >= pacing.empty_feeds_trip_limit:
-                    logger.warning(f"Paused: {consecutive_empty} consecutive empty feeds (possible silent throttling).")
-                    break
-                if consecutive_parse_errors >= pacing.parse_errors_trip_limit:
-                    logger.warning(f"Paused: {consecutive_parse_errors} parse errors (possible RPC schema drift).")
-                    break
 
             processed += 1
             if processed < args.limit:
@@ -256,13 +206,13 @@ async def run_scout(args: argparse.Namespace) -> None:
     finally:
         await browser.close()
         print(json.dumps(db.get_stats(), ensure_ascii=False, indent=2))
-        db.close()
 
 
 def main() -> None:
     default_pacing = PacingConfig()
     parser = argparse.ArgumentParser(description="Scoutify Level-1 Tehran Google Maps discovery runner")
     parser.add_argument("--db", type=Path, default=SCOUTIFY_DB_PATH)
+    parser.add_argument("--seed-db", type=Path, default=SEED_DB_PATH)
     parser.add_argument("--init-grid", action="store_true", help="Populate initial Tehran quadtree grid cells")
     parser.add_argument("--waves", nargs="+", type=int, default=[1], help="Which keyword waves to initialize (1, 2, 3)")
     parser.add_argument("--wave", type=int, default=None, help="Scan only this wave")

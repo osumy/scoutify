@@ -116,6 +116,9 @@ class TestGridAndDB(unittest.TestCase):
                 "COPY public.businesses_business (id, kind, name, phone, moderation_status, is_active) FROM stdin;\n"
                 "uuid-1\tvenue\tکافه تست\t09121234567\tapproved\tt\n"
                 "malformed-only-two-cols\tbad\n"
+                "\\.\n"
+                "COPY public.businesses_venue (business_id, latitude, longitude) FROM stdin;\n"
+                "uuid-1\t35.70\t51.39\n"
                 "\\.\n",
                 encoding="utf-8",
             )

@@ -1,4 +1,4 @@
-"""Read-only, zero-PII seed extractor from cafochino_backup.sql -> data/seed_venues.db.
+"""Read-only, validated seed extractor from cafochino_backup.sql -> data/seed_venues.db.
 
 Extracts ONLY venue matching attributes:
 - businesses_business (kind='venue'): id (uuid), name, normalized phone digits, moderation_status, is_active
@@ -25,6 +25,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from config import DEFAULT_SQL_DUMP_PATH, SEED_DB_PATH, TEHRAN_BBOX
 from src.normalizer import normalize_phone
+from src.seeds import validate_seed
 
 COPY_RE = re.compile(r"^COPY public\.([a-zA-Z0-9_]+) \(([^)]+)\) FROM stdin;$")
 TARGET_TABLES = {
@@ -92,7 +93,7 @@ def iter_copy_blocks(
             while True:
                 data_line = fh.readline()
                 if not data_line:
-                    break
+                    raise ValueError(f"Truncated COPY block for {table}")
                 stripped = data_line.rstrip("\r\n")
                 if stripped == r"\.":
                     break
@@ -105,7 +106,7 @@ def iter_copy_blocks(
             yield table, cols, iter(rows)
 
 
-def extract_seed(sql_path: Path, out_db: Path) -> None:
+def extract_seed(sql_path: Path, out_db: Path, *, allow_shrink: bool = False) -> None:
     if not sql_path.exists():
         raise FileNotFoundError(f"SQL dump not found: {sql_path}")
 
@@ -115,8 +116,11 @@ def extract_seed(sql_path: Path, out_db: Path) -> None:
     addresses: Dict[str, dict] = {}
     malformed_counts: Dict[str, int] = {}
 
-    for table, _cols, rows in iter_copy_blocks(sql_path, malformed_counts=malformed_counts):
+    for table, cols, rows in iter_copy_blocks(sql_path, malformed_counts=malformed_counts):
         if table == "businesses_business":
+            required = {"id", "kind", "name", "moderation_status", "is_active"}
+            if not required.issubset(cols):
+                raise ValueError(f"Missing business columns: {sorted(required.difference(cols))}")
             for r in rows:
                 if r.get("kind") != "venue":
                     continue
@@ -164,6 +168,8 @@ def extract_seed(sql_path: Path, out_db: Path) -> None:
                     "district": r.get("district"),
                 }
 
+    if not businesses:
+        raise ValueError("No venue businesses found in SQL COPY data")
     out_db.parent.mkdir(parents=True, exist_ok=True)
     tmp_db = out_db.with_suffix(out_db.suffix + ".tmp")
     if tmp_db.exists():
@@ -261,6 +267,15 @@ def extract_seed(sql_path: Path, out_db: Path) -> None:
         cur.execute("CREATE INDEX idx_seed_coords ON seed_venues(in_tehran_bbox, lat, lng)")
         cur.execute("CREATE INDEX idx_seed_status ON seed_venues(moderation_status, is_active)")
         con.commit()
+        usable = validate_seed(con)
+        if out_db.exists() and not allow_shrink:
+            previous = sqlite3.connect(out_db.resolve().as_uri() + "?mode=ro", uri=True)
+            try:
+                previous_count = previous.execute("SELECT COUNT(*) FROM seed_venues").fetchone()[0]
+            finally:
+                previous.close()
+            if usable < previous_count * 0.8:
+                raise ValueError(f"Seed shrank from {previous_count} rows to {usable} usable rows. Check the dump before using --allow-shrink.")
         con.close()
         tmp_db.replace(out_db)
     except Exception:
@@ -280,11 +295,12 @@ def extract_seed(sql_path: Path, out_db: Path) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Extract zero-PII seed SQLite DB from cafochino_backup.sql")
+    parser = argparse.ArgumentParser(description="Extract validated seed SQLite DB from cafochino_backup.sql")
     parser.add_argument("--sql", type=Path, default=DEFAULT_SQL_DUMP_PATH)
     parser.add_argument("--out", type=Path, default=SEED_DB_PATH)
+    parser.add_argument("--allow-shrink", action="store_true", help="Allow replacing a larger seed after checking the dump")
     args = parser.parse_args()
-    extract_seed(args.sql, args.out)
+    extract_seed(args.sql, args.out, allow_shrink=args.allow_shrink)
 
 
 if __name__ == "__main__":
