@@ -76,7 +76,7 @@ def decide_cell(cell: dict, res: CellScanResult, known: int) -> tuple[str, str |
         return retry, res.error or res.status
     if res.error:
         return retry, res.error
-    if res.parse_errors:
+    if res.unrecovered_parse_errors:
         return retry, "parse_errors"
     if res.status == "no_results" and not known and not res.limited_view:
         return "done", None
@@ -94,6 +94,8 @@ def decide_cell(cell: dict, res: CellScanResult, known: int) -> tuple[str, str |
     if dense:
         return ("split" if cell["zoom"] < MAX_ZOOM else "capped_max_zoom"), None
     if not res.reached_end:
+        if res.raw_count >= FEED_CAP_NEAR or (res.raw_count >= 100 and cell.get("attempts", 0) >= 1):
+            return "done", "feed_cap_reached"
         return retry, "incomplete_scroll"
     return "done", None
 
@@ -120,7 +122,7 @@ def save_scan(db: ScoutifyDB, cell: dict, res: CellScanResult, known: int) -> st
         )
     logger.info(f"{cid}: {status} local={res.in_bounds_count} organic={res.organic_count} "
                 f"usable={res.usable_count} limited={res.limited_view} known={known} "
-                f"new={new_count} end={res.reached_end} reason={reason}")
+                f"new={new_count} end={res.reached_end} parse_errors={res.parse_errors} reason={reason}")
     return status
 
 
@@ -188,7 +190,8 @@ async def process_queue(args: argparse.Namespace, db: ScoutifyDB) -> None:
             save_scan(db, cell, res, count_in_cell(points, cell))
             no_leads = not res.usable_count and (res.status in ("ok", "single_place") or res.limited_view)
             consecutive_empty = consecutive_empty + 1 if no_leads else 0
-            consecutive_parse_errors = consecutive_parse_errors + res.parse_errors if res.parse_errors else 0
+            errors = res.unrecovered_parse_errors
+            consecutive_parse_errors = consecutive_parse_errors + errors if errors else 0
             if (res.status == "blocked"
                     or consecutive_empty >= pacing.empty_feeds_trip_limit
                     or consecutive_parse_errors >= pacing.parse_errors_trip_limit):

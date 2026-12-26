@@ -206,7 +206,16 @@ class PipelineTests(unittest.TestCase):
         result = CellScanResult("ok", places=[example()], raw_count=120, organic_count=120, in_bounds_count=87, limited_view=True)
         self.assertEqual(decide_cell(self.cell, result, 0)[0], "split")
         result.in_bounds_count = 7
-        self.assertEqual(decide_cell(self.cell, result, 4)[0], "retry_later")
+        self.assertEqual(decide_cell(self.cell, result, 4), ("done", "feed_cap_reached"))
+        result.raw_count = 100
+        result.organic_count = 92
+        self.assertEqual(decide_cell(self.cell, result, 4), ("retry_later", "incomplete_scroll"))
+        self.assertEqual(decide_cell(dict(self.cell, attempts=1), result, 4), ("done", "feed_cap_reached"))
+        result.raw_count = 60
+        result.organic_count = 60
+        self.assertEqual(decide_cell(dict(self.cell, attempts=1), result, 4), ("retry_later", "incomplete_scroll"))
+        result.raw_count = 120
+        result.organic_count = 120
         result.reached_end = True
         self.assertEqual(decide_cell(self.cell, result, 4)[0], "done")
         self.assertEqual(decide_cell(dict(self.cell, zoom=18), result, known)[0], "capped_max_zoom")
@@ -262,6 +271,41 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(self.db.get_stats()["cells"], {"retry_later": 2, "pending": 1})
         self.assertEqual(self.db.get_stats()["incomplete_scroll_cells"], 2)
         self.assertEqual(self.db.reset_cells_for_retry("limited"), 2)
+
+    def test_one_rpc_error_with_complete_dom_is_recoverable(self):
+        scan = CellScanResult("ok", places=[example(fid=f"0x1:0x{i:x}") for i in range(1, 121)],
+                              raw_count=120, organic_count=120, in_bounds_count=7,
+                              rpc_places_count=100, dom_cards_count=120, parse_errors=1,
+                              limited_view=True, reached_end=True)
+        self.assertEqual(decide_cell(self.cell, scan, 4), ("done", None))
+        self.assertEqual(decide_cell(self.cell, scan, 609), ("split", None))
+        for key, value in (("reached_end", False), ("dom_cards_count", 119),
+                           ("rpc_places_count", 0), ("parse_errors", 2)):
+            with self.subTest(key=key), patch.object(scan, key, value):
+                self.assertEqual(decide_cell(self.cell, scan, 4), ("retry_later", "parse_errors"))
+        scan.places[0]["lat"] = None
+        self.assertEqual(decide_cell(self.cell, scan, 4), ("retry_later", "parse_errors"))
+
+    def test_limited_footer_does_not_interrupt_pagination(self):
+        browser = ScoutBrowser()
+        page = browser._page = MagicMock()
+        page.url = "https://www.google.com/maps/search/test"
+        page.goto = AsyncMock()
+        page.locator.return_value.first.wait_for = AsyncMock()
+        page.locator.return_value.count = AsyncMock(return_value=0)
+        cards = [{"title": f"Cafe {i}", "href": f"/maps/place/test/!1s0x11:0x{i}!3d35.706!4d51.398"}
+                 for i in (1, 2)]
+        browser._extract_dom_cards = AsyncMock(side_effect=[cards[:1], cards[1:], cards[1:]])
+        page.evaluate = AsyncMock(side_effect=[
+            {"textTail": "نمای محدودی از Google Maps را می‌بینید."}, 1000,
+            {"textTail": "به‌پایان فهرست رسیده‌اید. نمای محدود"}, "نمای محدود",
+        ])
+        with patch("src.browser.asyncio.sleep", new=AsyncMock()):
+            result = asyncio.run(browser.scan_cell(self.cell))
+        self.assertEqual(result.scrolls_done, 2)
+        self.assertTrue(result.limited_view and result.reached_end)
+        self.assertEqual(result.usable_count, 2)
+        self.assertEqual(decide_cell(self.cell, result, 2), ("done", None))
 
     def test_block_always_stops_even_with_usable_lead(self):
         scan = CellScanResult("blocked", places=[example()], organic_count=1, limited_view=True, error="http_429")
