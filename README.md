@@ -168,7 +168,8 @@ Use the pilot to diagnose a single session. It shares the production scanner. A 
 
 - `limited_notice=sign_in_for_more_features` means the notice opened a dialog about signing in for features such as reviews and photos. The pilot does not sign in. The dialog alone does not establish a block, a cause for missing records or a guarantee of complete results after login.
 - `observed_unique_fids` includes partial probes. `total_unique_fids` counts only completed probes. Per-probe `fields_present` counts parsed values, including zero, and `verified_in_bounds` counts organic pins within the probe rectangle.
-- A CAPTCHA or explicit HTTP block takes priority over inspecting notices. A limited or incomplete run exits with status 2. Keep the retry queue separate from coverage estimates.
+- A CAPTCHA or explicit HTTP block takes priority over inspecting notices. Incomplete pilots exit with status 2. A limited notice alone does not affect the exit code. The pilot uses the same default scroll budget as the main scanner.
+- A single failed RPC is logged but does not force a retry when other RPCs yielded places, the end marker appeared, and every merged listing has a complete verified DOM card with a name, pin and place link. Multiple failures, a missing end marker or incomplete evidence keep the parse error actionable.
 
 Review the [Google Maps terms](https://www.google.com/help/terms_maps/) before use. They restrict mass downloading and bulk feeds. A successful pilot does not confer permission to build a city-wide database.
 

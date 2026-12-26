@@ -178,6 +178,15 @@ class CellScanResult:
     def usable_count(self) -> int:
         return sum(usable_discovery(p) for p in self.places)
 
+    @property
+    def unrecovered_parse_errors(self) -> int:
+        """Tolerate a partial RPC failure only when the complete feed is independently visible."""
+        if (self.parse_errors == 1 and self.status == "ok" and not self.error and self.reached_end
+                and 0 < self.rpc_places_count <= self.dom_cards_count
+                and self.dom_cards_count == self.raw_count == self.usable_count):
+            return 0
+        return self.parse_errors
+
 
 def _norm_merge_title(title: Optional[str]) -> str:
     return " ".join((title or "").strip().lower().split())

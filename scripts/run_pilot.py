@@ -90,7 +90,8 @@ async def run_engine(engine: str, probes: List[tuple], pacing: PacingConfig) -> 
             if scan.limited_view and status not in ("blocked", "error"):
                 notice = await browser.inspect_limited_notice()
             usable = scan.usable_count
-            if status in ("ok", "single_place") and (scan.error or scan.parse_errors or not scan.reached_end or not usable):
+            errors = scan.unrecovered_parse_errors
+            if status in ("ok", "single_place") and (scan.error or errors or not scan.reached_end or not usable):
                 status = "incomplete"
             fids = sorted({p["fid"] for p in scan.places if p.get("fid")})
             results.append(ProbeResult(
@@ -113,7 +114,7 @@ async def run_engine(engine: str, probes: List[tuple], pacing: PacingConfig) -> 
             ))
             print(f"  {status} usable={usable} limited={scan.limited_view} end={scan.reached_end}")
             empty_streak = empty_streak + 1 if not usable and (scan.status in ("ok", "single_place") or scan.limited_view) else 0
-            parse_streak = parse_streak + scan.parse_errors if scan.parse_errors else 0
+            parse_streak = parse_streak + errors if errors else 0
             if (scan.status == "blocked" or empty_streak >= pacing.empty_feeds_trip_limit
                     or parse_streak >= pacing.parse_errors_trip_limit):
                 break
@@ -215,7 +216,7 @@ def main() -> None:
     parser.add_argument("--quick", action="store_true", help="Run only 2 probes (hl=fa vs hl=en on Enghelab)")
     parser.add_argument("--delay-min", type=float, default=5.0)
     parser.add_argument("--delay-max", type=float, default=8.0)
-    parser.add_argument("--max-scrolls", type=int, default=14)
+    parser.add_argument("--max-scrolls", type=int, default=PacingConfig().max_scrolls_per_cell)
     args = parser.parse_args()
     asyncio.run(main_async(args))
 
